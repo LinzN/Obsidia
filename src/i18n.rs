@@ -498,6 +498,14 @@ const DE: &[(&str, &str)] = &[
     ("The Apple Mobile Device Service is not running - Obsidia cannot see devices.", "Der Apple Mobile Device Service läuft nicht – Obsidia kann keine Geräte erkennen."),
     ("Get Apple drivers", "Apple-Treiber holen"),
     ("Start it in services.msc or restart the computer.", "In services.msc starten oder den Computer neu starten."),
+    ("\u{e4e0} \"Find My\" seems to be on ({}). After the restore the device can only be set up with the Apple ID and password of its owner. Turn it off in Settings first if the device is handed over.", "\u{e4e0} „Wo ist?“ scheint aktiv zu sein ({}). Nach der Wiederherstellung lässt sich das Gerät nur mit Apple-ID und Passwort des Besitzers einrichten. Bei einer Geräteübergabe vorher in den Einstellungen ausschalten."),
+    ("Downloads", "Downloads"),
+    ("No downloads running.", "Keine Downloads aktiv."),
+    ("{} of {}", "{} von {}"),
+    ("{} left", "noch {}"),
+    ("Finished", "Abgeschlossen"),
+    ("\u{e256}  Open firmware folder", "\u{e256}  Firmware-Ordner öffnen"),
+    ("{} download(s) running - show progress", "{} Download(s) aktiv – Fortschritt anzeigen"),
 ];
 
 #[cfg(test)]

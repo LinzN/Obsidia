@@ -103,8 +103,19 @@ enum Load<T> {
 }
 
 struct Download {
+    /// e.g. "iPhone 14 Pro - 27.2.1 (24B156)"
+    label: String,
     progress: Progress,
     cancel: Arc<AtomicBool>,
+    /// Bytes per second, smoothed.
+    speed: f64,
+    sample: (Instant, u64),
+}
+
+/// A download that ended, shown in the downloads window.
+struct FinishedDownload {
+    label: String,
+    result: Result<PathBuf, String>,
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -250,6 +261,8 @@ struct App {
     firmwares: HashMap<String, Load<DeviceInfo>>,
     show_unsigned: bool,
     downloads: HashMap<String, Download>,
+    finished_downloads: Vec<FinishedDownload>,
+    show_downloads: bool,
     local_files: Vec<firmware::LocalFirmware>,
     clean_pending: bool,
 
@@ -319,6 +332,8 @@ impl App {
             firmwares: HashMap::new(),
             show_unsigned: false,
             downloads: HashMap::new(),
+            finished_downloads: Vec::new(),
+            show_downloads: false,
             local_files: Vec::new(),
             clean_pending: false,
             selection: None,
@@ -539,15 +554,36 @@ impl App {
                 }
                 Msg::DlProgress(url, p) => {
                     if let Some(d) = self.downloads.get_mut(&url) {
+                        if let Progress::Downloading { done, .. } = p {
+                            let (at, bytes) = d.sample;
+                            let dt = at.elapsed().as_secs_f64();
+                            if dt >= 1.0 {
+                                // a resumed download starts above zero
+                                let now = done.saturating_sub(bytes) as f64 / dt;
+                                d.speed = if d.speed == 0.0 {
+                                    now
+                                } else {
+                                    d.speed * 0.7 + now * 0.3
+                                };
+                                d.sample = (Instant::now(), done);
+                            }
+                        }
                         d.progress = p;
                     }
                 }
                 Msg::DlDone(url, res) => {
-                    self.downloads.remove(&url);
-                    match res {
+                    let label = self
+                        .downloads
+                        .remove(&url)
+                        .map(|d| d.label)
+                        .unwrap_or_default();
+                    match &res {
                         Ok(path) => self.log(format!("Download complete: {}", path.display())),
                         Err(e) => self.log(format!("Download failed: {e}")),
                     }
+                    self.finished_downloads
+                        .insert(0, FinishedDownload { label, result: res });
+                    self.finished_downloads.truncate(5);
                     self.refresh_local_files();
                 }
                 Msg::Log(line) => {
@@ -755,14 +791,21 @@ impl App {
             return;
         }
         let cancel = Arc::new(AtomicBool::new(false));
+        let model = match self.firmwares.get(&fw.identifier) {
+            Some(Load::Ready(info)) => info.name.clone(),
+            _ => fw.identifier.clone(),
+        };
         self.downloads.insert(
             fw.url.clone(),
             Download {
+                label: format!("{model} - {} ({})", fw.version, fw.buildid),
                 progress: Progress::Downloading {
                     done: 0,
                     total: fw.filesize,
                 },
                 cancel: cancel.clone(),
+                speed: 0.0,
+                sample: (Instant::now(), 0),
             },
         );
         self.log(format!("Downloading {} ...", fw.file_name()));
@@ -1327,28 +1370,41 @@ impl App {
                     self.show_log = !self.show_log;
                 }
                 let active = self.downloads.len();
-                let dl = if active > 0 {
+                // overall progress of all running downloads
+                let (done, total) =
+                    self.downloads
+                        .values()
+                        .fold((0u64, 0u64), |(d, t), dl| match dl.progress {
+                            Progress::Downloading { done, total } => (d + done, t + total),
+                            Progress::Verifying => (d, t),
+                        });
+                let dl = if active > 0 && total > 0 {
+                    format!("\u{e20c} {:.0} %", done as f64 / total as f64 * 100.0)
+                } else if active > 0 {
                     format!("\u{e20c} {active}")
                 } else {
                     "\u{e20c}".to_string()
                 };
                 let resp = ui
                     .add(
-                        egui::Button::new(RichText::new(dl).size(16.0))
-                            .min_size(egui::vec2(34.0, 32.0)),
+                        egui::Button::new(RichText::new(dl).size(if active > 0 {
+                            13.0
+                        } else {
+                            16.0
+                        }))
+                        .selected(self.show_downloads)
+                        .min_size(egui::vec2(34.0, 32.0)),
                     )
                     .on_hover_text(if active > 0 {
-                        trf("{} download(s) running - open firmware folder", &[&active])
+                        trf("{} download(s) running - show progress", &[&active])
                     } else {
-                        tr("Open the firmware folder").to_string()
+                        tr("Downloads").to_string()
                     });
                 if resp.clicked() {
-                    if let Ok(dir) = firmware::firmware_dir() {
-                        open_path(&dir);
-                    }
+                    self.show_downloads = !self.show_downloads;
                 }
                 if active > 0 {
-                    ui.spinner();
+                    ui.ctx().request_repaint_after(Duration::from_millis(500));
                 }
             });
         });
@@ -2058,6 +2114,142 @@ impl App {
                 });
             }
         });
+    }
+
+    fn downloads_window(&mut self, ctx: &egui::Context) {
+        if !self.show_downloads {
+            return;
+        }
+        let mut open = true;
+        let mut cancel = None;
+        let mut clear = false;
+        egui::Window::new(tr("Downloads"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(420.0)
+            .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-12.0, 60.0))
+            .show(ctx, |ui| {
+                ui.set_width(420.0);
+                if self.downloads.is_empty() {
+                    ui.label(RichText::new(tr("No downloads running.")).weak());
+                }
+                let mut running: Vec<(&String, &Download)> = self.downloads.iter().collect();
+                running.sort_by(|a, b| a.1.label.cmp(&b.1.label));
+                for (url, dl) in running {
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(&dl.label).strong());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if matches!(dl.progress, Progress::Downloading { .. })
+                                && ui
+                                    .small_button("\u{e4f6}")
+                                    .on_hover_text(tr("Cancel (can be resumed)"))
+                                    .clicked()
+                            {
+                                cancel = Some(url.clone());
+                            }
+                        });
+                    });
+                    match dl.progress {
+                        Progress::Downloading { done, total } => {
+                            let frac = if total > 0 {
+                                done as f32 / total as f32
+                            } else {
+                                0.0
+                            };
+                            ui.add(
+                                egui::ProgressBar::new(frac)
+                                    .desired_height(8.0)
+                                    .fill(ACCENT),
+                            );
+                            let mut info =
+                                trf("{} of {}", &[&HumanBytes(done), &HumanBytes(total)]);
+                            if dl.speed > 0.0 {
+                                info.push_str(&format!("  ·  {}/s", HumanBytes(dl.speed as u64)));
+                                if total > done {
+                                    let secs = ((total - done) as f64 / dl.speed) as u64;
+                                    info.push_str("  ·  ");
+                                    info.push_str(&trf("{} left", &[&format_duration(secs)]));
+                                }
+                            }
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(info).small().weak());
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            RichText::new(format!("{:.0} %", frac * 100.0)).small(),
+                                        );
+                                    },
+                                );
+                            });
+                        }
+                        Progress::Verifying => {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label(RichText::new(tr("Verifying ...")).small().weak());
+                            });
+                        }
+                    }
+                    ui.add_space(4.0);
+                    ui.separator();
+                }
+                if !self.finished_downloads.is_empty() {
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(tr("Finished")).weak().small());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button(tr("Clear")).clicked() {
+                                clear = true;
+                            }
+                        });
+                    });
+                    for f in &self.finished_downloads {
+                        ui.horizontal(|ui| match &f.result {
+                            Ok(path) => {
+                                ui.label(RichText::new("\u{e182}").color(GREEN));
+                                ui.label(&f.label);
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui
+                                            .small_button("\u{e256}")
+                                            .on_hover_text(tr("Show in folder"))
+                                            .clicked()
+                                        {
+                                            if let Some(dir) = path.parent() {
+                                                open_path(dir);
+                                            }
+                                        }
+                                    },
+                                );
+                            }
+                            Err(e) => {
+                                ui.label(RichText::new("\u{e4f6}").color(RED));
+                                ui.label(&f.label).on_hover_text(e);
+                            }
+                        });
+                    }
+                }
+                ui.add_space(8.0);
+                if ui.button(tr("\u{e256}  Open firmware folder")).clicked() {
+                    if let Ok(dir) = firmware::firmware_dir() {
+                        open_path(&dir);
+                    }
+                }
+            });
+        if !open {
+            self.show_downloads = false;
+        }
+        if clear {
+            self.finished_downloads.clear();
+        }
+        if let Some(url) = cancel {
+            if let Some(dl) = self.downloads.get(&url) {
+                dl.cancel.store(true, Ordering::Relaxed);
+            }
+        }
     }
 
     fn about_window(&mut self, ctx: &egui::Context) {
@@ -3825,6 +4017,7 @@ impl eframe::App for App {
         self.settings_window(&ctx);
         self.dfu_window(&ctx);
         self.about_window(&ctx);
+        self.downloads_window(&ctx);
         self.drivers_window(&ctx);
         self.flash_dialog(&ctx);
         self.backup_dialogs(&ctx);
@@ -4559,4 +4752,14 @@ fn hardware_card(ui: &mut egui::Ui, report: &Report) {
                 ui.end_row();
             }
         });
+}
+
+/// "4:05" or "1:02:03".
+fn format_duration(secs: u64) -> String {
+    let (h, m, s) = (secs / 3600, secs / 60 % 60, secs % 60);
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m}:{s:02}")
+    }
 }
