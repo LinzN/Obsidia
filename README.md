@@ -27,8 +27,13 @@ from [ipsw.me](https://ipsw.me).
   capacity, battery, serial, ECID and UDID
 - Browse firmwares for the connected device or **any** iPhone / iPad model
 - See at a glance which versions Apple **currently signs**
-- **Download** IPSW files with progress, resume and SHA-1 verification
-- **Flash** with one click: clean restore (erase) or update (keep data)
+- **Download** IPSW files with progress, resume and SHA-1 verification; the downloads window
+  shows speed and remaining time
+- **Flash** with one click: update (keep data) or clean restore (erase)
+- Checks before anything on the device changes: drivers, free space, the right model, an
+  undamaged file and whether Apple still signs the version
+- Starts over by itself after a lost connection. If a restore fails, Obsidia says why and
+  what state the device is in
 - Drag & drop a local `.ipsw` onto the window to flash it
 - Downloaded firmware is reused while Apple signs it; optional auto-clean removes expired files
 - Step-by-step guides for recovery and DFU mode for every iPhone and iPad generation
@@ -98,17 +103,16 @@ Or install a downloaded package directly:
 sudo apt install ./obsidia_<version>-1_amd64.deb
 ```
 
-This pulls in `libimobiledevice-utils`, `irecovery`, `idevicerestore`, `ideviceinstaller` and `usbmuxd`.
-Obsidia appears in the application menu.
+The package contains the libimobiledevice tools, because the ones of Ubuntu and Debian are too
+old for current iOS versions. Obsidia appears in the application menu.
 
 ### macOS
 
-```sh
-brew install libimobiledevice libirecovery idevicerestore
-```
+Open `obsidia-<version>-macos-arm64.dmg` and drag Obsidia into *Applications*. It needs a Mac
+with Apple silicon, the libimobiledevice tools are part of the app.
 
-Open `obsidia-<version>-macos-arm64.dmg` and drag Obsidia into *Applications*. The app is
-not notarized yet: on first launch right-click it and choose *Open*.
+The app is not notarized yet, so macOS blocks the first launch. Open it once, then click
+*Open Anyway* under *System Settings > Privacy & Security*.
 
 ## Files
 
@@ -116,7 +120,7 @@ not notarized yet: on first launch right-click it and choose *Open*.
 |---|---|
 | `C:\Obsidia\Firmware` (Windows), `Documents/Obsidia/Firmware` (Linux, macOS) | Downloaded IPSW files (reused while signed) |
 | `Documents/Obsidia/Backups` | Device backups |
-| `Documents/Obsidia/Logs` | Log of every restore, saved device logs |
+| `Documents/Obsidia/Logs` | Log of every restore, Obsidia's own log (`obsidia.log`), saved device logs |
 | `Documents/Obsidia/Reports` | Exported device reports |
 | `Documents/Obsidia/Photos`, `Screenshots`, `CrashReports` | Copied from the device |
 
@@ -149,10 +153,14 @@ rights are told about new versions but are not offered the installer.
 Obsidia looks for the libimobiledevice tools in this order:
 
 1. the directory in `OBSIDIA_TOOLS`
-2. a `tools` folder next to the executable
+2. a `tools` folder next to the executable; Linux: `/usr/lib/obsidia/tools`
 3. the directory of the executable
 4. `PATH`
-5. Windows: `C:\msys64\ucrt64\bin`, `C:\msys64\mingw64\bin`; macOS: `/opt/homebrew/bin`, `/usr/local/bin`
+5. Windows: `C:\msys64\ucrt64\bin`, `C:\msys64\mingw64\bin`, `C:\msys64\clang64\bin`;
+   macOS: `/opt/homebrew/bin`, `/usr/local/bin`; Linux: `/usr/bin`, `/usr/local/bin`
+
+Relative entries in `PATH` are ignored. An `idevicerestore` from before iOS 16 is not used for
+newer versions, because the restore would fail half-way.
 
 ## Command line
 
@@ -171,7 +179,9 @@ obsidia recovery | exit-recovery
 obsidia update                           # check for and install a new version
 ```
 
-With several devices connected, select one with `-u <UDID|ECID>`.
+With several devices connected, select one with `-u <UDID|ECID|serial number>`.
+`flash` asks before it starts, `-y` skips the question. Ctrl+C stops a download, a backup or
+a restore cleanly. The exit code is 0 only if everything worked.
 
 Set `OBSIDIA_API` to use an ipsw.me-compatible mirror.
 
@@ -179,16 +189,24 @@ Set `OBSIDIA_API` to use an ipsw.me-compatible mirror.
 
 ```sh
 cargo build --release
+cargo test
 ```
+
+`tests/cli.rs` flashes imitated devices, so no iPhone is needed.
 
 On Linux the GUI needs the usual X11/Wayland development headers:
 `libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev libgl1-mesa-dev`.
 
+`packaging/build-tools.sh dist/tools` builds the libimobiledevice tools on Linux and macOS, in the
+versions set in `packaging/tools.txt`. The Windows package uses the same versions. Point
+`OBSIDIA_TOOLS` to the folder to use them without a package.
+
 Packaging lives in `packaging/` (WiX MSI, `cargo deb`, `.app`/`.dmg`). GitHub Actions
-builds all installers on every push (`build.yml`). Releases: run *Actions > Release > Run workflow*
-and enter the version (e.g. `0.5.0`; empty = next patch version). The workflow sets the
-version, commits and tags it and starts the build, which publishes the GitHub release.
-Locally the same works with `scripts/release.sh 0.5.0` and `git push origin main v0.5.0`.
+runs the tests and builds all installers on every push (`build.yml`). Releases: run
+*Actions > Release > Run workflow* and enter the version (e.g. `1.2.0`; empty = next patch
+version). The workflow sets the version, commits and tags it and starts the build, which
+publishes the GitHub release if all tests pass.
+Locally the same works with `scripts/release.sh 1.2.0` and `git push origin main v1.2.0`.
 
 ## Troubleshooting
 
@@ -197,6 +215,8 @@ Locally the same works with `scripts/release.sh 0.5.0` and `git push origin main
   app / iTunes, and make sure the device shows up there.
 - **Uploads abort in recovery mode (iPhone 14 and newer):** install the classic Apple
   drivers (*Toolbox > Apple Drivers*) instead of the Store app's drivers.
+- **Something failed:** `Documents/Obsidia/Logs` contains the log of every restore and of
+  Obsidia itself.
 - **Backup restore fails:** turn off "Find My" on the device first.
 - **Restore fails:** put the device into **DFU mode** and try again.
 - **Activation Lock** still applies after a restore - you need the Apple ID password.
@@ -217,5 +237,8 @@ Obsidia is developed by [MirraNET](https://mirranet.de). Source code, issues and
 
 ## License
 
-MIT. The bundled libimobiledevice tools are licensed under the LGPL-2.1 / LGPL-3.0
-by their respective authors. Icons: [Phosphor Icons](https://phosphoricons.com) (MIT). Font: [Inter](https://rsms.me/inter/) (SIL Open Font License, see `assets/fonts/Inter-LICENSE.txt`).
+MIT. The packages also contain the tools of [libimobiledevice](https://github.com/libimobiledevice)
+(LGPL-2.1, LGPL-3.0 and GPL-2.0) and libraries they need. Their exact versions and license texts
+are in the `tools` folder of the package, on Linux in `/usr/share/doc/obsidia/tools`.
+Icons: [Phosphor Icons](https://phosphoricons.com) (MIT). Font: [Inter](https://rsms.me/inter/)
+(SIL Open Font License, see `assets/fonts/Inter-LICENSE.txt`).

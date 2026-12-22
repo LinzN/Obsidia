@@ -7,8 +7,8 @@ exceptions:
 - **Update check:** on start-up Obsidia asks the GitHub API for the latest release. No device
   or personal data is sent. The check can be turned off in the settings or by policy
   (see [README](../README.md#updates)); the Microsoft Store version has no own update check.
-- **Firmware list:** when a device is connected, its model identifier is sent to
-  [ipsw.me](https://ipsw.me) to list the available firmware.
+- **Firmware list:** when a device is connected and before a restore, its model identifier is
+  sent to [ipsw.me](https://ipsw.me) to list the available firmware.
 - **Restore:** during a restore, device identifiers are sent to Apple's signing server.
   This is required by Apple to install firmware.
 - **Apple drivers (Windows):** only when you ask for it, Apple's official installer is
@@ -19,7 +19,11 @@ installed apps, the "Find My" state, photos, crash reports and the system log â€
 shown in the program or saved to folders on your computer when you ask for it. It is never
 sent anywhere. Backup passwords are only passed to the backup tool and are not stored.
 
-Obsidia has no telemetry, analytics or crash reporting and no user accounts.
+Obsidia writes what it does into log files in `Documents/Obsidia/Logs`. They contain the
+names, serial numbers and ECIDs of the devices. If Obsidia crashes, the reason is saved in the
+same folder. These files stay on your computer.
+
+Obsidia has no telemetry or analytics, sends no crash reports and has no user accounts.
 
 Contact: niklas.linz@mirranet.de ([MirraNET](https://mirranet.de))
 

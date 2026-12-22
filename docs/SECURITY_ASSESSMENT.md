@@ -5,9 +5,9 @@
 | **Document type** | Vendor self-assessment for software onboarding |
 | **Product** | Obsidia – iPhone / iPad firmware tool |
 | **Vendor** | MirraNET ([mirranet.de](https://mirranet.de)) |
-| **Version covered** | 0.4.x |
+| **Version covered** | 1.0.5 and newer |
 | **Platforms** | Windows 10/11 (x64, MSI or Microsoft Store), Debian/Ubuntu (amd64), macOS 11+ (Apple Silicon) |
-| **Date** | 2026-11-25 |
+| **Date** | 2026-12-22 |
 | **Status** | Self-assessment, not independently audited |
 
 This document gives security, IT and compliance teams the information they need to
@@ -67,6 +67,7 @@ firmware that Apple currently authorizes; the device itself verifies Apple's sig
 |          idevicecrashreport, idevicescreenshot,     |
 |          afcclient                                  |
 |            |   restore authorization (HTTPS) -------+----> Apple signing server
+|            |   connections of the device ------------+----> Apple servers
 |            |                                        |
 |            +-- USB via usbmuxd / Apple Mobile Device Service
 |                                                     |
@@ -78,13 +79,14 @@ firmware that Apple currently authorizes; the device itself verifies Apple's sig
 | Component | Description | Origin |
 |---|---|---|
 | `obsidia` | Main program (GUI and CLI) | This project, Rust |
-| libimobiledevice tools | Talk to the device over USB | libimobiledevice project (LGPL) |
+| libimobiledevice tools | Talk to the device over USB | libimobiledevice project (LGPL / GPL) |
 | `idevicerestore` | Performs the firmware restore / update | libimobiledevice project (LGPL) |
-| `ideviceinstaller`, `afcclient`, `idevicesyslog`, `idevicecrashreport`, `idevicediagnostics` | App management, photo export, system log, crash reports, battery data | libimobiledevice project (LGPL) |
+| `ideviceinstaller`, `afcclient`, `idevicesyslog`, `idevicecrashreport`, `idevicediagnostics` | App management, photo export, system log, crash reports, battery data | libimobiledevice project (LGPL / GPL) |
 | Apple Mobile Device Service (Windows) / `usbmuxd` (Linux) | USB multiplexing to the device | Apple / libimobiledevice |
 
-On Windows the helper tools are shipped inside the MSI / MSIX package (`<install dir>\tools`).
-On Linux and macOS they come from the system package manager.
+The helper tools are part of every package: `<install dir>\tools` on Windows,
+`/usr/lib/obsidia/tools` on Linux and `Obsidia.app/Contents/MacOS/tools` on macOS. All packages
+contain the same versions.
 
 ---
 
@@ -102,8 +104,9 @@ On Linux and macOS they come from the system package manager.
 | Exported photos, screenshots, crash reports | `Documents/Obsidia/Photos`, `Screenshots`, `CrashReports` | No | **Confidential** – personal data from the device |
 | List of installed apps | Memory only | No | Internal / personal data if the device is assigned to a person |
 | Apple driver package (Microsoft Store version) | `Documents/Obsidia/Drivers` | No | Public (Apple software) |
-| Activity log | Memory only, can be copied by the user | No | Internal |
-| Settings (auto-clean, automatic download, update check, language) | `obsidia/settings.json` in the user config folder | No | Internal |
+| Activity log | `Documents/Obsidia/Logs/obsidia.log`, put aside at 4 MB, one older file is kept | No | Internal – contains device names and identifiers (ECID, serial number) |
+| Crash report | `Documents/Obsidia/Logs/obsidia-crash.log`, only after a crash | No | Internal |
+| Settings (auto-clean, automatic download, automatic retry, update check, language, firmware and backup folder) | `obsidia/settings.json` in the user config folder | No | Internal |
 
 Storage locations: firmware is kept in `C:\Obsidia\Firmware` on Windows, a folder the installer
 creates with modify rights for the local *Users* group so that all users share the downloads
@@ -137,13 +140,14 @@ Obsidia does not store passwords, Apple ID credentials or any other secrets.
 | `api.ipsw.me` | Firmware list and signing status | HTTPS | Device model identifier | Obsidia |
 | `updates.cdn-apple.com` and other Apple CDN hosts | Firmware download | HTTPS | None beyond the request | Obsidia |
 | `gs.apple.com` | Restore authorization (Apple signing server) | HTTPS | Device identifiers such as ECID, firmware build | `idevicerestore` |
+| Other Apple servers, chosen by the device | During a restore the device can connect to Apple through the workstation | Chosen by the device | Not visible to Obsidia | The device, forwarded by `idevicerestore` |
 | `www.apple.com`, `secure-appldnld.apple.com` | Windows only, on demand: download of the official iTunes installer for the classic Apple USB drivers (*Toolbox > Apple Drivers* or the "Get Apple drivers" banner) | HTTPS | None beyond the request | Obsidia |
 | `api.github.com` | Update check (latest release) on start-up and on demand | HTTPS | None beyond the request (IP address, user agent with version) | Obsidia |
 | `apt.mirranet.de` | Linux only, if the MirraNET APT repository is configured: package index and package downloads by `apt` (signed with the MirraNET key) | HTTPS | None beyond the request | `apt` |
 | `github.com`, `objects.githubusercontent.com` / `release-assets.githubusercontent.com` | Download of an update installer and `SHA256SUMS`, only after the user clicks *Install update* | HTTPS | None beyond the request | Obsidia |
 
 - No inbound connections, no listening ports.
-- No telemetry, crash reporting or analytics. The only background request is the update
+- No telemetry or analytics, crash reports stay on the computer. The only background request is the update
   check against GitHub (see section 5.1).
 - The Apple driver installer is only used after the user starts *Toolbox > Apple Drivers*.
   Obsidia checks that the installer and the extracted `AppleMobileDeviceSupport64.msi`
@@ -155,12 +159,15 @@ Obsidia does not store passwords, Apple ID credentials or any other secrets.
   Organisations that distribute Apple drivers centrally can skip this feature.
 - On Windows Obsidia checks with `sc query` whether the Apple Mobile Device Service is
   installed and running and shows a notice if it is not. This is a local check.
-- Firmware downloads are verified against the SHA-1 checksum published by ipsw.me.
+- Firmware is only downloaded from `*.apple.com` and `*.cdn-apple.com`, whatever address ipsw.me
+  returns (except with a mirror, see below). It is verified against the SHA-1 checksum published
+  by ipsw.me after the download and again before every restore.
   Independently of that, the device only accepts firmware that is signed by Apple and
   personalized for that device by Apple's signing server.
 
 **Proxies and TLS inspection:**
-- Obsidia honours the standard `HTTPS_PROXY` / `HTTP_PROXY` environment variables.
+- Obsidia uses the proxy of the system settings (Windows, macOS) or the standard `HTTPS_PROXY` /
+  `HTTP_PROXY` environment variables. `idevicerestore` only knows the environment variables.
 - Obsidia trusts the operating system certificate store in addition to a built-in Mozilla
   CA list, so corporate TLS inspection works if the inspection root CA is deployed to the
   workstations. The helper tools (`idevicerestore`) use their own CA bundle on Windows;
@@ -168,7 +175,8 @@ Obsidia does not store passwords, Apple ID credentials or any other secrets.
 - The ipsw.me endpoint can be replaced with an internal, compatible mirror via the
   `OBSIDIA_API` environment variable.
 
-Firewall allow list: `api.ipsw.me`, `*.cdn-apple.com`, `gs.apple.com` (TCP 443), `www.apple.com` and
+Firewall allow list: `api.ipsw.me`, `*.cdn-apple.com`, `gs.apple.com` and, for the device during a
+restore, other `*.apple.com` hosts (TCP 443), `www.apple.com` and
 `secure-appldnld.apple.com` for the optional driver installer, plus
 `api.github.com`, `github.com` and `*.githubusercontent.com` if the updater is used.
 
@@ -180,7 +188,7 @@ Firewall allow list: `api.ipsw.me`, `*.cdn-apple.com`, `gs.apple.com` (TCP 443),
   for the platform (MSI / `.deb` / `.dmg`) is downloaded and verified against the release's
   `SHA256SUMS` file. A mismatch aborts the update.
 - Windows: the MSI is started with `msiexec /passive` and asks for elevation (UAC); Obsidia
-  closes itself. Linux: `pkexec apt-get install`. macOS: the disk image is opened.
+  closes itself, but not while it works on a device. Linux: `pkexec apt-get install`. macOS: the disk image is opened.
 - The checksum file comes from the same release as the installer. It protects against
   corrupted downloads, but not against a compromised GitHub account (see R11).
 - **Company control:** set the policy value
@@ -200,8 +208,8 @@ Firewall allow list: `api.ipsw.me`, `*.cdn-apple.com`, `gs.apple.com` (TCP 443),
 |---|---|---|---|
 | Windows (MSI) | Per-machine, requires administrator | Standard user | Files in `Program Files\Obsidia`, start menu and desktop shortcut, uninstall entry, registry key `HKLM\Software\MirraNET\Obsidia`, folder `C:\Obsidia\Firmware` with modify rights for *Users* (kept on uninstall) |
 | Windows (Microsoft Store) | MSIX, per user, no administrator needed | Standard user (full trust desktop app) | Package managed by Windows; firmware folder `C:\Obsidia\Firmware` created on first start; no drivers or services installed |
-| Linux | `.deb`, requires root | Standard user with USB access via `usbmuxd` | Binary in `/usr/bin`, desktop entry, icons; depends on `libimobiledevice-utils`, `irecovery`, `idevicerestore`, `ideviceinstaller`, `usbmuxd` |
-| macOS | Drag & drop `.app` | Standard user | App in `/Applications`; tools installed via Homebrew |
+| Linux | `.deb`, requires root | Standard user with USB access via `usbmuxd` | Binary in `/usr/bin`, tools in `/usr/lib/obsidia`, desktop entry, icons; depends on `usbmuxd` and `libirecovery-common` (access rights for devices in recovery mode) |
+| macOS | Drag & drop `.app` | Standard user | App in `/Applications` |
 
 Obsidia does not install services, scheduled tasks or autostart entries, and installs drivers only when a user starts *Toolbox > Apple Drivers* (section 5). Updates run only when a user starts them (section 5.1). On
 Windows the Apple USB drivers come from Apple (Apple Devices app or iTunes) and must be
@@ -221,16 +229,16 @@ msiexec /x obsidia-<version>-x64.msi /qn
 | Item | Status |
 |---|---|
 | Source code | Public on GitHub (`LinzN/obsidia`), MIT license |
-| Language | Rust (memory-safe); no `unsafe` code in the application except one Windows console API call |
-| Third-party Rust crates | ~450 crates in the dependency tree (GUI, HTTP, TLS); versions pinned via `Cargo.lock` |
-| Bundled native tools (Windows) | libplist, libimobiledevice-glue, libusbmuxd, libtatsu, libimobiledevice, libirecovery, idevicerestore and ideviceinstaller, built from the current upstream sources on every build (versions in `tools/VERSIONS.txt`); OpenSSL, curl, libzip and other runtime DLLs from MSYS2 packages |
-| Build | GitHub Actions on GitHub-hosted runners; release artifacts are built from the tagged commit |
+| Language | Rust (memory-safe); `unsafe` only for calls to the operating system (console, signals, USB, power management, installer rights) |
+| Third-party Rust crates | ~560 crates in the dependency tree (GUI, HTTP, TLS); versions pinned via `Cargo.lock` |
+| Bundled native tools | libplist, libimobiledevice-glue, libusbmuxd, libtatsu, libimobiledevice, libirecovery, idevicerestore and ideviceinstaller, built from fixed commits (`packaging/tools.txt`, also in `VERSIONS.txt` of the package). Windows: OpenSSL, curl, libzip and other runtime DLLs from MSYS2 packages. Linux and macOS: libzip from a fixed commit, on macOS also OpenSSL 3.5; curl, zlib and the rest from the system |
+| Build | GitHub Actions on GitHub-hosted runners, external actions pinned to a commit; release artifacts are built from the tagged commit. A release needs passing tests on Windows, Linux and macOS, and every packaged program is started once |
 | Code signing | Microsoft Store package signed by Microsoft; MSI, executables and macOS app are unsigned / not notarized |
 | SBOM | Not yet published |
-| Vulnerability scanning | Not yet automated |
+| Vulnerability scanning | `cargo audit` on every push to `main` |
 
-Licenses of bundled components: MIT / Apache-2.0 (Rust crates), LGPL-2.1 / LGPL-3.0
-(libimobiledevice tools, shipped as separate executables and libraries).
+Licenses of bundled components: MIT / Apache-2.0 (Rust crates), LGPL-2.1 / LGPL-3.0 / GPL-2.0
+(libimobiledevice tools, shipped as separate executables with their license texts).
 
 ---
 
@@ -239,13 +247,13 @@ Licenses of bundled components: MIT / Apache-2.0 (Rust crates), LGPL-2.1 / LGPL-
 | ID | Risk | Likelihood | Impact | Mitigation | Status |
 |---|---|---|---|---|---|
 | R1 | Unsigned binaries (MSI, `.deb`, `.dmg`) cannot be verified for origin and integrity; blocked by Smart App Control / application control | High | Medium | Use the Microsoft Store version (signed by Microsoft) where possible; otherwise allow by file hash and download only from the official release page | Partially mitigated |
-| R2 | Erase restore deletes all data on a device by mistake (also several devices at once) | Medium | High | Confirmation dialog listing every device and the firmware, additional devices must be ticked one by one; warning when "Find My" is on; backup function; restrict usage to trained staff | Partially mitigated |
+| R2 | Erase restore deletes all data on a device by mistake (also several devices at once) | Medium | High | "Keep data" is preselected in the window; confirmation dialog with name and serial number of every device and the firmware, additional devices must be ticked one by one; the device is addressed by its ECID, never "the first one found"; warning when "Find My" is on; backup function; restrict usage to trained staff | Partially mitigated |
 | R3 | Unencrypted device backups on workstation disks | Medium | High | Enable backup encryption on devices, store backups on encrypted volumes, delete when no longer needed | Organizational |
 | R4 | Restored device loses MDM supervision / enrollment | Medium | Medium | Use Automated Device Enrollment so devices re-enroll after restore | Organizational |
 | R5 | Activation Lock blocks a restored device | Medium | Medium | Remove Activation Lock via MDM / Apple Business Manager before restoring | Organizational |
 | R6 | Compromised firmware download | Low | Low | HTTPS, SHA-1 check, device verifies Apple signature – manipulated firmware cannot be installed | Mitigated |
-| R7 | Compromised third-party dependency (supply chain) | Low | High | Pinned `Cargo.lock`; add `cargo audit` / `cargo deny` and SBOM to CI | Open |
-| R8 | Outdated bundled native tools | Medium | Medium | Tools are refreshed on every release build; document versions in release notes | Partially mitigated |
+| R7 | Compromised third-party dependency (supply chain) | Low | High | Pinned `Cargo.lock`, tools and build actions; `cargo audit` on every push; SBOM still to come | Partially mitigated |
+| R8 | Outdated bundled native tools | Medium | Medium | Fixed versions that are tested before they are raised; check for new versions before every release; versions are listed in the package | Partially mitigated |
 | R9 | Availability of ipsw.me (third-party service) | Low | Low | Internal mirror via `OBSIDIA_API`; local IPSW import | Mitigated |
 | R10 | Device identifiers shared with Apple and ipsw.me | High | Low | Required for the restore process; document in the record of processing activities | Accepted |
 | R11 | Malicious update through a compromised GitHub account or release pipeline | Low | High | Update needs user action and admin rights; SHA-256 check; companies disable the updater (`OBSIDIA_NO_UPDATE_CHECK=1`) and distribute reviewed versions. The Store version is updated only through Microsoft's certification | Partially mitigated |
@@ -266,7 +274,7 @@ Rating scale: Low / Medium / High.
   consent. A restore cannot be undone.
 - **Works council / employee monitoring:** Obsidia does not monitor users, but backups give
   access to personal content. Involve the works council where required.
-- **Licensing:** MIT for Obsidia; LGPL for the bundled tools (no copyleft obligations for
+- **Licensing:** MIT for Obsidia; LGPL and GPL for the bundled tools (no copyleft obligations for
   internal use; redistribution must keep the license notices).
 - **Export control:** Uses standard TLS only; no custom cryptography.
 
@@ -280,7 +288,7 @@ Use this checklist in the software approval process.
 - [ ] Business owner and purpose documented (who uses Obsidia, for which devices)
 - [ ] Risk register (section 8) reviewed and residual risks accepted
 - [ ] Record of processing activities updated (section 9)
-- [ ] License review completed (MIT, LGPL)
+- [ ] License review completed (MIT, LGPL, GPL)
 
 **Installation and hardening**
 - [ ] Installer downloaded from the official GitHub release page only
@@ -314,11 +322,10 @@ Use this checklist in the software approval process.
 1. Authenticode-sign the MSI, `obsidia.exe` and all bundled tools; notarize the macOS app
    (the Microsoft Store package is already signed by Microsoft).
 2. Publish an SBOM (CycloneDX) with every release (`SHA256SUMS` is already published).
-3. Add `cargo audit` and `cargo deny` to CI and fail builds on known vulnerabilities.
-4. Verify firmware with SHA-256 where available.
-5. Optional admin settings (e.g. disable "Erase", fixed backup location) via registry / config file.
-6. Optional audit log written to disk (who restored which device, when).
-7. Sign update metadata (e.g. minisign) so updates can be verified independently of GitHub.
+3. Verify firmware with SHA-256 where available.
+4. Optional admin settings (e.g. disable "Erase", fixed backup location) via registry / config file.
+5. Optional audit log (who restored which device, when).
+6. Sign update metadata (e.g. minisign) so updates can be verified independently of GitHub.
 
 ---
 
