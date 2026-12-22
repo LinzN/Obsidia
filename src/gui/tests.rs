@@ -538,7 +538,12 @@ fn unreadable(w: &Window) -> Vec<String> {
     let mut inks: Vec<Ink> = Vec::new();
     // what comes later is drawn on top; windows cover what is behind them
     let mut covers: Vec<(usize, egui::Rect)> = Vec::new();
-    let mut shapes: Vec<_> = output.shapes.iter().rev().map(|s| (s.clip_rect, &s.shape)).collect();
+    let mut shapes: Vec<_> = output
+        .shapes
+        .iter()
+        .rev()
+        .map(|s| (s.clip_rect, &s.shape))
+        .collect();
     while let Some((clip, shape)) = shapes.pop() {
         match shape {
             egui::Shape::Vec(inner) => shapes.extend(inner.iter().rev().map(|s| (clip, s))),
@@ -666,12 +671,36 @@ fn read_everything(language: &str, name: &'static str) {
     let set = |change: fn(&mut App)| Box::new(change) as Change;
     let (target, target2, target3) = (phone.clone(), phone.clone(), phone.clone());
     let windows: Vec<(&str, Change, Change)> = vec![
-        ("settings", set(|a| a.show_settings = true), set(|a| a.show_settings = false)),
-        ("about", set(|a| a.show_about = true), set(|a| a.show_about = false)),
-        ("log", set(|a| a.show_log = true), set(|a| a.show_log = false)),
-        ("downloads", set(|a| a.show_downloads = true), set(|a| a.show_downloads = false)),
-        ("drivers", set(|a| a.open_drivers()), set(|a| a.drivers = None)),
-        ("dfu", set(|a| a.open_dfu_assistant(None)), set(|a| a.dfu = None)),
+        (
+            "settings",
+            set(|a| a.show_settings = true),
+            set(|a| a.show_settings = false),
+        ),
+        (
+            "about",
+            set(|a| a.show_about = true),
+            set(|a| a.show_about = false),
+        ),
+        (
+            "log",
+            set(|a| a.show_log = true),
+            set(|a| a.show_log = false),
+        ),
+        (
+            "downloads",
+            set(|a| a.show_downloads = true),
+            set(|a| a.show_downloads = false),
+        ),
+        (
+            "drivers",
+            set(|a| a.open_drivers()),
+            set(|a| a.drivers = None),
+        ),
+        (
+            "dfu",
+            set(|a| a.open_dfu_assistant(None)),
+            set(|a| a.dfu = None),
+        ),
         (
             "delete backup",
             set(|a| a.confirm_delete_backup = Some(backup("a", true))),
@@ -682,7 +711,10 @@ fn read_everything(language: &str, name: &'static str) {
             Box::new(move |a| {
                 a.backup_restore = Some(device_pages::RestoreDialog {
                     target: target.clone(),
-                    backup: BackupInfo { encrypted: true, ..backup("a", true) },
+                    backup: BackupInfo {
+                        encrypted: true,
+                        ..backup("a", true)
+                    },
                     password: String::new(),
                 })
             }),
@@ -728,7 +760,11 @@ fn read_everything(language: &str, name: &'static str) {
             }),
             set(|_| ()),
         ),
-        ("notes", set(|a| a.show_release_notes = true), set(|a| a.show_release_notes = false)),
+        (
+            "notes",
+            set(|a| a.show_release_notes = true),
+            set(|a| a.show_release_notes = false),
+        ),
     ];
     for (what, open, close) in &windows {
         open(w.app());
@@ -754,11 +790,19 @@ fn read_everything(language: &str, name: &'static str) {
         Some(jobs::Ended::Done("The device starts now.".into())),
         Some(jobs::Ended::Failed("It did not work. ".repeat(20))),
     ] {
-        w.app().flash_view = Some(FlashView { label: phone.label(), result });
+        w.app().flash_view = Some(FlashView {
+            label: phone.label(),
+            result,
+        });
         check(&mut w, "progress");
     }
     let problems: Vec<_> = problems.into_iter().collect();
-    assert!(problems.is_empty(), "{} problems:\n{}", problems.len(), problems.join("\n"));
+    assert!(
+        problems.is_empty(),
+        "{} problems:\n{}",
+        problems.len(),
+        problems.join("\n")
+    );
 }
 
 fn an_app(name: &str) -> crate::apps::App {
@@ -791,7 +835,10 @@ fn fill(app: &mut App, phone: &Device, name: &str) {
         ..backup("a", complete)
     };
     app.backups = Some(vec![long(true), long(false)]);
-    let damaged = firmware::LocalFirmware { damaged: true, ..a_file() };
+    let damaged = firmware::LocalFirmware {
+        damaged: true,
+        ..a_file()
+    };
     let renamed = firmware::LocalFirmware {
         path: format!("{name} {name}.ipsw").into(),
         product: None,
@@ -801,7 +848,13 @@ fn fill(app: &mut App, phone: &Device, name: &str) {
     app.local_files = vec![a_file(), damaged, renamed];
     let key = phone.key().to_string();
     let list = Some(Ok(vec![an_app(name), an_app("Notes")]));
-    app.apps.insert(key.clone(), device_pages::AppsState { list, loading: false });
+    app.apps.insert(
+        key.clone(),
+        device_pages::AppsState {
+            list,
+            loading: false,
+        },
+    );
     app.encryption.insert(key.clone(), Answer::No);
     app.find_my.insert(key.clone(), Answer::Yes);
     let battery = diagnostics::Battery {
@@ -824,7 +877,11 @@ fn fill(app: &mut App, phone: &Device, name: &str) {
         storage_total: Some(1_000_000_000_000),
         storage_free: Some(123_000_000_000),
     };
-    let state = DiagState { report: Some(Ok(report)), loading: false, fetched: Instant::now() };
+    let state = DiagState {
+        report: Some(Ok(report)),
+        loading: false,
+        fetched: Instant::now(),
+    };
     app.diag.insert(key, state);
     let label = format!("{name} - 18.2.1 (22C152)");
     let (done, total) = (3_000_000_000, 8_000_000_000);
@@ -843,7 +900,8 @@ fn fill(app: &mut App, phone: &Device, name: &str) {
             speed: 123_456_789.0,
             sample: (Instant::now(), done),
         };
-        app.downloads.insert(format!("https://firmware.invalid/{i}"), download);
+        app.downloads
+            .insert(format!("https://firmware.invalid/{i}"), download);
     }
     app.finished_downloads = [
         jobs::Ended::Done(String::new()),
