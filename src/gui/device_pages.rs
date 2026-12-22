@@ -388,11 +388,10 @@ impl App {
                     &backup.date,
                 ],
             ));
-            let serial = dlg.target.serial.as_deref().unwrap_or(&dlg.target.udid);
             ui.label(
                 RichText::new(trf(
-                    "Target: {} ({}, {})",
-                    &[&dlg.target.label(), &dlg.target.product, &serial],
+                    "Target: {}, {}",
+                    &[&dlg.target.label(), &dlg.target.product],
                 ))
                 .strong(),
             );

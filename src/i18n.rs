@@ -539,7 +539,7 @@ const DE: &[(&str, &str)] = &[
     ("Incomplete", "Unvollständig"),
     ("Date", "Datum"),
     ("Backup of {} ({}, iOS {}) from {}", "Backup von {} ({}, iOS {}) vom {}"),
-    ("Target: {} ({}, {})", "Ziel: {} ({}, {})"),
+    ("Target: {}, {}", "Ziel: {}, {}"),
     ("This device is no longer connected.", "Dieses Gerät ist nicht mehr verbunden."),
     ("Backing up {} ...", "{} wird gesichert …"),
     ("Restoring the backup to {} ...", "Das Backup wird auf {} wiederhergestellt …"),

@@ -2114,21 +2114,7 @@ impl App {
             .or(detected)
             .unwrap_or(Family::IPhoneModern);
 
-        ui.horizontal(|ui| {
-            if ui
-                .add(theme::accent_button(
-                    tr("\u{e3d0}  Start DFU assistant"),
-                    ACCENT,
-                    true,
-                ))
-                .on_hover_text(tr(
-                    "Guides you through the button sequence with a timer and detects DFU mode",
-                ))
-                .clicked()
-            {
-                self.open_dfu_assistant(Some(family));
-            }
-            ui.add_space(12.0);
+        let mut picker = |ui: &mut egui::Ui| {
             ui.label(tr("Device:"));
             egui::ComboBox::from_id_salt("guide_family")
                 .selected_text(tr(family.label()))
@@ -2145,7 +2131,34 @@ impl App {
                         }
                     }
                 });
-        });
+        };
+        // The device choice gets its own row when both don't fit side by side.
+        let narrow = ui.available_width() < 660.0;
+        let start = ui
+            .horizontal(|ui| {
+                let start = ui
+                    .add(theme::accent_button(
+                        tr("\u{e3d0}  Start DFU assistant"),
+                        ACCENT,
+                        true,
+                    ))
+                    .on_hover_text(tr(
+                        "Guides you through the button sequence with a timer and detects DFU mode",
+                    ))
+                    .clicked();
+                if !narrow {
+                    ui.add_space(12.0);
+                    picker(ui);
+                }
+                start
+            })
+            .inner;
+        if narrow {
+            ui.horizontal(picker);
+        }
+        if start {
+            self.open_dfu_assistant(Some(family));
+        }
         ui.add_space(10.0);
 
         egui::ScrollArea::vertical().show(ui, |ui| {
@@ -3296,9 +3309,17 @@ impl App {
                     info_rows(ui, &rows);
                 });
                 ui.add_space(14.0);
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.y = 8.0;
                     let busy = self.busy();
                     let normal = dev.mode == Mode::Normal;
+                    if ui
+                        .add(theme::accent_button(tr("\u{e2de}  Flash"), ACCENT, true))
+                        .clicked()
+                    {
+                        self.tab = Tab::Flash;
+                        self.page = FlashPage::SmartFlash;
+                    }
                     if ui
                         .add_enabled(!busy && normal, egui::Button::new(tr("\u{e248}  Backup")))
                         .clicked()
@@ -3322,13 +3343,6 @@ impl App {
                         .clicked()
                     {
                         self.start_exit_recovery(dev.clone());
-                    }
-                    if ui
-                        .add(theme::accent_button(tr("\u{e2de}  Flash"), ACCENT, true))
-                        .clicked()
-                    {
-                        self.tab = Tab::Flash;
-                        self.page = FlashPage::SmartFlash;
                     }
                 });
             });
