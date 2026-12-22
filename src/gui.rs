@@ -461,7 +461,7 @@ impl App {
             confirm_delete_firmware: None,
             selection: None,
             described: HashMap::new(),
-            erase: false,
+            erase: true,
             job: None,
             leaving: None,
             closing: Closing::No,

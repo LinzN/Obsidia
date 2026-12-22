@@ -179,6 +179,7 @@ fn the_flash_dialog_belongs_to_one_device() {
     w.found(&[one.clone(), two.clone()], &[]);
     w.app().select_device(&two);
     w.draw();
+    w.click("Keep data (update)");
     w.click(FLASH);
     assert!(w.sees("Flash firmware") && w.sees(&two.label()));
     assert!(w.enabled("Update"));
@@ -204,6 +205,8 @@ fn older_versions_need_an_erased_device() {
     let old = Selection::Firmware("https://firmware.invalid/18.2.ipsw".into());
     w.app().selection = Some(old.clone());
     w.draw();
+    assert!(w.enabled(FLASH), "erasing is the default");
+    w.click("Keep data (update)");
     assert!(!w.enabled(FLASH));
     assert!(w.sees("only possible with \"Erase\""));
     w.click("Erase (clean restore)");
