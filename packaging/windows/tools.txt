@@ -1,0 +1,13 @@
+# Sources of the tools in the Windows package, built in this order from
+# https://github.com/libimobiledevice.
+#
+# Obsidia reads the output of these tools. After changing a version, flash a
+# device once before the next release.
+libplist c403a05ce018e3606f943be8c1e66c471bc50ed8
+libimobiledevice-glue 864943c7ad090ca1d90f49d1cd1321a84e9db617
+libusbmuxd 9e277ffea2f43d95e1c39af5a181958547b88592
+libtatsu 3af0becb0424cc2929c544a32af0f46dd318c4b7
+libimobiledevice a7c6a134fec64be56bf689032d0487f728e22d84
+libirecovery d767ca577ad4bc365570a7ef079c8d9a8ab03baa
+idevicerestore ed14f0693d80947f539c2a7597999fb90ee1dcf9
+ideviceinstaller 1762d5f12fc590b48877aac644ba3bccb72f33f9

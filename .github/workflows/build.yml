@@ -7,30 +7,82 @@ on:
   pull_request:
   workflow_dispatch:
 
+# only the job that publishes a release may write
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # a newer push replaces a running build, but nothing interrupts a release
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 env:
   CARGO_TERM_COLOR: always
 
+# Actions are pinned to a commit because a tag can be moved to other code.
 jobs:
+  test:
+    name: Tests (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-09
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      # not --release, the imitated devices only work in a debug build
+      - name: Test
+        run: cargo test --locked
+
+  lint:
+    # Shows up on every push but does not stop a release: new Rust versions
+    # bring new warnings, and a fix must not wait for them.
+    name: Lint and known vulnerabilities
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-09
+        with:
+          toolchain: stable
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: taiki-e/install-action@18101caa61cb89118e2ee749786f33c6d1f8a8cb # v2.90.9
+        with:
+          tool: cargo-audit
+
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo audit
+
   windows:
     name: Windows MSI
     runs-on: windows-latest
+    timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-09
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Build
         run: cargo build --release --locked
 
       - name: Set up MSYS2
-        uses: msys2/setup-msys2@v2
+        uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2.34.0
         with:
           msystem: UCRT64
           update: true
@@ -51,23 +103,25 @@ jobs:
 
       # The packaged idevicerestore is too old for current devices and iOS
       # versions (Apple rejects its TSS requests), so build the whole stack
-      # from the current sources.
+      # from the versions in tools.txt.
       - name: Build libimobiledevice stack from source
         shell: msys2 {0}
         run: |
           set -e
+          sources=$PWD/packaging/windows/tools.txt
           mkdir -p /tmp/limd && cd /tmp/limd
-          for repo in libplist libimobiledevice-glue libusbmuxd libtatsu libimobiledevice libirecovery idevicerestore ideviceinstaller; do
+          while read -r repo commit <&3; do
             echo "::group::$repo"
             git clone --quiet "https://github.com/libimobiledevice/$repo.git"
             cd "$repo"
+            git checkout --quiet "$commit"
             echo "$repo $(git describe --tags --always)" | tee -a /tmp/limd/versions.txt
             ./autogen.sh --prefix=/ucrt64 --without-cython --disable-static
             make -j"$(nproc)"
             make install
             cd ..
             echo "::endgroup::"
-          done
+          done 3< <(grep -v '^#' "$sources" | tr -d '\r')
           cat /tmp/limd/versions.txt
 
       - name: Collect files
@@ -91,6 +145,18 @@ jobs:
           cp /ucrt64/etc/ssl/certs/ca-bundle.crt dist/etc/ssl/certs/ca-bundle.crt
           cp /tmp/limd/versions.txt dist/tools/VERSIONS.txt
 
+      # Only with what is in the package, otherwise a forgotten DLL shows up
+      # on the computers of the users.
+      - name: Start every program once
+        shell: msys2 {0}
+        timeout-minutes: 5
+        run: |
+          windows=$(cygpath "$SYSTEMROOT")
+          for exe in dist/obsidia.exe dist/tools/*.exe; do
+            PATH="$windows/System32:$windows" "$exe" --version ||
+              { echo "::error::$exe does not start"; exit 1; }
+          done
+
       - name: Build MSI
         shell: pwsh
         run: |
@@ -101,7 +167,7 @@ jobs:
           wix build packaging\windows\obsidia.wxs -arch x64 -ext WixToolset.UI.wixext `
             -d "Version=$version" -d "Root=$PWD" -o "out\obsidia-$version-x64.msi"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: windows
           path: out/*.msi
@@ -142,7 +208,7 @@ jobs:
           & $makeappx.FullName pack /d $layout /p "msix\obsidia-$version-x64-store.msix" /o
           if ($LASTEXITCODE -ne 0) { throw "makeappx failed" }
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: msix-store
           path: msix/*.msix
@@ -150,25 +216,39 @@ jobs:
 
   linux:
     name: Linux package
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
+    # The package needs a system at least as new as the one it is built on.
+    # GitHub's own Ubuntu 22.04 runner is removed in April 2027.
+    container: ubuntu:22.04
+    timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-
       - name: Install build dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev libgl1-mesa-dev
+          apt-get update
+          apt-get install -y build-essential ca-certificates curl git pkg-config zstd \
+            libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev libgl1-mesa-dev
 
-      - uses: taiki-e/install-action@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-09
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - uses: taiki-e/install-action@18101caa61cb89118e2ee749786f33c6d1f8a8cb # v2.90.9
         with:
           tool: cargo-deb
 
       - name: Build .deb
         run: cargo deb --locked
 
-      - uses: actions/upload-artifact@v4
+      - name: Install it once
+        run: |
+          apt-get install -y ./target/debian/*.deb
+          obsidia --version
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: linux
           path: target/debian/*.deb
@@ -177,10 +257,15 @@ jobs:
   macos:
     name: macOS disk image
     runs-on: macos-latest
+    timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-09
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Build
         run: cargo build --release --locked
@@ -191,7 +276,7 @@ jobs:
           mkdir -p out
           packaging/macos/build-dmg.sh target/release/obsidia "$version" "out/obsidia-$version-macos-arm64.dmg"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: macos
           path: out/*.dmg
@@ -202,11 +287,14 @@ jobs:
     # release; Obsidia's updater finds it through the API.
     name: Publish release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [windows, linux, macos]
-    runs-on: ubuntu-latest
+    needs: [test, windows, linux, macos]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
     steps:
       # installers plus the Store package (for upload to Partner Center)
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: "{windows,linux,macos,msix-store}"
           path: dist
@@ -218,12 +306,14 @@ jobs:
           sha256sum * > SHA256SUMS
           cat SHA256SUMS
 
-      - uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ github.ref_name }}
-          name: Obsidia ${{ github.ref_name }}
-          files: dist/*
-          generate_release_notes: true
+      # Stays a draft until every file is uploaded, so the updater never finds
+      # an incomplete release.
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: gh release create "$TAG" dist/* --verify-tag --title "Obsidia $TAG" --generate-notes
 
   apt:
     # Publish the release .deb to the MirraNET APT repository (apt.mirranet.de).
@@ -231,11 +321,14 @@ jobs:
     # secrets are not configured.
     name: Publish to APT repository
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: linux
+    needs: [test, linux]
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: dist
           pattern: linux

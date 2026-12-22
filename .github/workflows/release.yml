@@ -21,17 +21,18 @@ jobs:
   tag:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: main
           fetch-depth: 0
 
       - name: Choose version
         id: version
+        env:
+          INPUT: ${{ inputs.version }}
         run: |
           current=$(grep -m1 '^version' Cargo.toml | cut -d '"' -f2)
-          version="${{ inputs.version }}"
-          version="${version#v}"
+          version="${INPUT#v}"
           if [ -z "$version" ]; then
             if git rev-parse -q --verify "refs/tags/v$current" >/dev/null; then
               IFS=. read -r major minor patch <<<"$current"
@@ -42,6 +43,8 @@ jobs:
           fi
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::Version must be X.Y.Z, got '$version'"; exit 1; }
           if git rev-parse -q --verify "refs/tags/v$version" >/dev/null; then echo "::error::v$version already exists"; exit 1; fi
+          newest=$(printf '%s\n' "$current" "$version" | sort -V | tail -n1)
+          [ "$version" = "$newest" ] || { echo "::error::$version is older than the current version $current"; exit 1; }
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "current=$current" >> "$GITHUB_OUTPUT"
 
@@ -57,7 +60,7 @@ jobs:
             git push origin "v$VERSION"
           else
             scripts/release.sh "$VERSION"
-            git push origin HEAD:main "v$VERSION"
+            git push --atomic origin HEAD:main "v$VERSION"
           fi
 
       - name: Build and publish
@@ -65,7 +68,8 @@ jobs:
         # build is started explicitly for the tag.
         env:
           GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
         run: |
-          gh workflow run build.yml --ref "v${{ steps.version.outputs.version }}"
-          echo "### Obsidia ${{ steps.version.outputs.version }}" >> "$GITHUB_STEP_SUMMARY"
-          echo "Tagged v${{ steps.version.outputs.version }}; the *Build* workflow builds the installers and publishes the release." >> "$GITHUB_STEP_SUMMARY"
+          gh workflow run build.yml --ref "v$VERSION"
+          echo "### Obsidia $VERSION" >> "$GITHUB_STEP_SUMMARY"
+          echo "Tagged v$VERSION; the *Build* workflow runs the tests, builds the installers and publishes the release." >> "$GITHUB_STEP_SUMMARY"

@@ -24,5 +24,10 @@ done
 cp "$root/assets/logo-512.png" "$iconset/icon_256x256@2x.png"
 iconutil -c icns "$iconset" -o "$app/Contents/Resources/obsidia.icns"
 
+# The compiler signs only the program. Without a signature for the whole
+# bundle macOS calls a downloaded app damaged and does not offer to open it.
+codesign --force --sign - "$app"
+codesign --verify --strict "$app"
+
 ln -s /Applications "$work/dmg/Applications"
 hdiutil create -volname "Obsidia" -srcfolder "$work/dmg" -ov -format UDZO "$out"
