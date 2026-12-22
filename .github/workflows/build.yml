@@ -149,11 +149,16 @@ jobs:
           cp /tmp/limd/versions.txt dist/tools/VERSIONS.txt
           cp -r /tmp/limd/licenses dist/tools/
           # the other DLLs come from packages of MSYS2
-          (cd dist/tools && printf '/ucrt64/bin/%s\n' *.dll) | xargs pacman -Qqo 2>/dev/null | sort -u |
-            while read -r package; do
-              cp -r "/ucrt64/share/licenses/${package#mingw-w64-ucrt-x86_64-}" dist/tools/licenses/ ||
-                echo "::warning::no license text for $package"
-            done
+          for dll in dist/tools/*.dll; do
+            pacman -Qqo "/ucrt64/bin/${dll##*/}" 2>/dev/null || true
+          done | sort -u | while read -r package; do
+            texts=$(pacman -Qlq "$package" | grep '/share/licenses/[^/]*/$' || true)
+            if [ -n "$texts" ]; then
+              cp -r $texts dist/tools/licenses/
+            else
+              echo "::warning::no license text for $package"
+            fi
+          done
           ls dist/tools/licenses
 
       # Only with what is in the package, otherwise a forgotten DLL shows up
