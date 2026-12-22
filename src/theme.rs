@@ -27,6 +27,8 @@ pub const RADIUS_CARD: u8 = 10;
 pub fn apply(ctx: &egui::Context) {
     load_system_font(ctx);
 
+    // otherwise a system with light colours replaces everything below
+    ctx.set_theme(egui::Theme::Dark);
     let mut v = egui::Visuals::dark();
     let control = CornerRadius::same(RADIUS);
 

@@ -483,6 +483,19 @@ fn draw_everything(language: &str) {
     }
 }
 
+/// Windows and macOS come with light colours, Obsidia only has dark ones.
+#[test]
+fn light_system_colours_change_nothing() {
+    let mut w = Window::new();
+    // the harness has chosen dark ones, a real window starts like this
+    w.0.ctx.set_theme(egui::ThemePreference::System);
+    theme::apply(&w.0.ctx);
+    let before = w.0.ctx.global_style();
+    w.0.input_mut().system_theme = Some(egui::Theme::Light);
+    w.draw();
+    assert_eq!(w.0.ctx.global_style(), before);
+}
+
 #[test]
 fn everything_can_be_drawn_in_english() {
     draw_everything("en");
