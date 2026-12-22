@@ -57,7 +57,10 @@ pub fn run(order: Order, cancel: &AtomicBool, report: &Report) -> Result<String>
 
     let ipsw = match &order.source {
         Source::File(path) => path.clone(),
-        Source::Firmware(fw) => fetch(fw, cancel, report)?,
+        Source::Firmware(fw) => {
+            check_tool(&fw.version)?;
+            fetch(fw, cancel, report)?
+        }
     };
     let info = inspect(&ipsw, &order, cancel, report)?;
     check_space(&info)?;
@@ -125,6 +128,16 @@ fn check_computer() -> Result<()> {
     }
 }
 
+fn check_tool(version: &str) -> Result<()> {
+    if version_key(version) >= version_key("16") && device::restore_tool_is_old() {
+        bail!(trf(
+            "The installed idevicerestore is too old for version {}, the restore would fail half-way. The packages on the release page of Obsidia contain a current one.",
+            &[&version]
+        ));
+    }
+    Ok(())
+}
+
 pub fn progress_text(progress: &Progress) -> &'static str {
     match progress {
         Progress::Downloading { .. } => tr("Downloading firmware ..."),
@@ -173,6 +186,7 @@ pub fn check_fit(version: &str, products: &[String], dev: &Device, erase: bool) 
 /// signed by Apple.
 fn inspect(ipsw: &Path, order: &Order, cancel: &AtomicBool, report: &Report) -> Result<IpswInfo> {
     let info = firmware::describe(ipsw)?;
+    check_tool(&info.version)?;
     for dev in &order.targets {
         check_fit(&info.version, &info.products, dev, order.erase)?;
     }

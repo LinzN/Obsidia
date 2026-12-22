@@ -1,4 +1,4 @@
-# Sources of the tools in the Windows package, built in this order from
+# Sources of the tools in the packages, built in this order from
 # https://github.com/libimobiledevice.
 #
 # Obsidia reads the output of these tools. After changing a version, flash a

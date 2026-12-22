@@ -72,6 +72,15 @@ impl Bench {
         path.display().to_string()
     }
 
+    /// Another program in the place of a tool.
+    fn replace_tool(&self, name: &str, script: &str) {
+        let path = self.dir.join("tools").join(name);
+        fs::remove_file(&path).unwrap();
+        fs::write(&path, script).unwrap();
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+        fs::set_permissions(&path, mode).unwrap();
+    }
+
     fn start(&self, args: &[&str]) -> Child {
         let output = fs::File::create(self.dir.join("output")).unwrap();
         Command::new(env!("CARGO_BIN_EXE_obsidia"))
@@ -389,14 +398,32 @@ fn tells_what_is_wrong_with_the_device() {
 #[test]
 fn a_broken_installation_is_noticed_before_the_download() {
     let bench = Bench::new("broken", &["finished"]);
-    let tool = bench.dir.join("tools/idevicerestore");
-    fs::remove_file(&tool).unwrap();
-    let text = "#!/bin/sh\necho 'idevicerestore: error while loading shared libraries: \
-                libimobiledevice.so.6: cannot open shared object file' >&2\nexit 127\n";
-    fs::write(&tool, text).unwrap();
-    let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
-    fs::set_permissions(&tool, mode).unwrap();
+    bench.replace_tool(
+        "idevicerestore",
+        "#!/bin/sh\necho 'idevicerestore: error while loading shared libraries: \
+         libimobiledevice.so.6: cannot open shared object file' >&2\nexit 127\n",
+    );
     let (ok, output) = bench.run(&["flash", "--yes"]);
     assert!(!ok && output.contains("libimobiledevice.so.6"), "{output}");
     assert!(!output.contains("Downloading"), "{output}");
+}
+
+#[test]
+fn a_restore_tool_from_before_ios_16_is_not_used_for_it() {
+    let bench = Bench::new("old", &["finished"]);
+    // names a part of the firmware, but not those that came with iOS 16
+    let script = "#!/bin/sh\necho idevicerestore 1.0.0 RestoreSEP\n";
+    bench.replace_tool("idevicerestore", script);
+    let (ok, output) = bench.run(&["flash", "--yes"]);
+    assert!(
+        !ok && output.contains("too old for version 18.3"),
+        "{output}"
+    );
+    assert!(!output.contains("Downloading"), "{output}");
+    let file = bench.file("local.ipsw", &ipsw("18.3", "22D63", "iPhone15,2"));
+    let (ok, output) = bench.run(&["flash", "--yes", "--ipsw", &file]);
+    assert!(
+        !ok && output.contains("too old for version 18.3"),
+        "{output}"
+    );
 }

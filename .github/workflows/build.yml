@@ -26,7 +26,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, windows-latest, macos-latest]
+        # macOS: see the disk image
+        os: [ubuntu-24.04, windows-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:
@@ -108,7 +109,7 @@ jobs:
         shell: msys2 {0}
         run: |
           set -e
-          sources=$PWD/packaging/windows/tools.txt
+          sources=$PWD/packaging/tools.txt
           mkdir -p /tmp/limd && cd /tmp/limd
           while read -r repo commit <&3; do
             echo "::group::$repo"
@@ -119,6 +120,8 @@ jobs:
             ./autogen.sh --prefix=/ucrt64 --without-cython --disable-static
             make -j"$(nproc)"
             make install
+            mkdir -p /tmp/limd/licenses
+            for license in COPYING*; do cp "$license" "/tmp/limd/licenses/$repo-$license.txt"; done
             cd ..
             echo "::endgroup::"
           done 3< <(grep -v '^#' "$sources" | tr -d '\r')
@@ -144,6 +147,14 @@ jobs:
           mkdir -p dist/etc/ssl/certs
           cp /ucrt64/etc/ssl/certs/ca-bundle.crt dist/etc/ssl/certs/ca-bundle.crt
           cp /tmp/limd/versions.txt dist/tools/VERSIONS.txt
+          cp -r /tmp/limd/licenses dist/tools/
+          # the other DLLs come from packages of MSYS2
+          (cd dist/tools && printf '/ucrt64/bin/%s\n' *.dll) | xargs pacman -Qqo 2>/dev/null | sort -u |
+            while read -r package; do
+              cp -r "/ucrt64/share/licenses/${package#mingw-w64-ucrt-x86_64-}" dist/tools/licenses/ ||
+                echo "::warning::no license text for $package"
+            done
+          ls dist/tools/licenses
 
       # Only with what is in the package, otherwise a forgotten DLL shows up
       # on the computers of the users.
@@ -174,7 +185,7 @@ jobs:
           if-no-files-found: error
 
       # Microsoft Store package. It is uploaded unsigned to Partner Center,
-      # the Store signs it after certification. Not part of the GitHub release.
+      # the Store signs it after certification.
       - name: Build MSIX
         shell: pwsh
         env:
@@ -226,7 +237,8 @@ jobs:
         run: |
           apt-get update
           apt-get install -y build-essential ca-certificates curl git pkg-config zstd \
-            libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev libgl1-mesa-dev
+            libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev libgl1-mesa-dev \
+            autoconf automake libtool cmake libssl-dev libcurl4-openssl-dev libusb-1.0-0-dev zlib1g-dev
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -240,13 +252,11 @@ jobs:
         with:
           tool: cargo-deb
 
+      - name: Build libimobiledevice tools
+        run: packaging/build-tools.sh dist/tools
+
       - name: Build .deb
         run: cargo deb --locked
-
-      - name: Install it once
-        run: |
-          apt-get install -y ./target/debian/*.deb
-          obsidia --version
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -254,10 +264,32 @@ jobs:
           path: target/debian/*.deb
           if-no-files-found: error
 
+  linux-install:
+    name: Install on ${{ matrix.image }}
+    needs: linux
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ["ubuntu:22.04", "ubuntu:24.04", "ubuntu:26.04", "debian:12", "debian:13"]
+    runs-on: ubuntu-24.04
+    container: ${{ matrix.image }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: linux
+      - name: Install and start every program once
+        run: |
+          apt-get update
+          apt-get install -y ./*.deb
+          obsidia --version
+          obsidia list
+          for tool in /usr/lib/obsidia/tools/*; do "$tool" --version; done
+
   macos:
     name: macOS disk image
     runs-on: macos-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -267,14 +299,33 @@ jobs:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
+      # Not in a job of its own: there are often no two Macs available.
+      - name: Test
+        run: cargo test --locked
+
       - name: Build
         run: cargo build --release --locked
+
+      - name: Build libimobiledevice tools
+        run: |
+          brew install --quiet autoconf automake libtool pkgconf
+          packaging/build-tools.sh dist/tools
 
       - name: Build .dmg
         run: |
           version=$(grep -m1 '^version' Cargo.toml | cut -d '"' -f2)
           mkdir -p out
-          packaging/macos/build-dmg.sh target/release/obsidia "$version" "out/obsidia-$version-macos-arm64.dmg"
+          packaging/macos/build-dmg.sh target/release/obsidia dist/tools "$version" "out/obsidia-$version-macos-arm64.dmg"
+
+      - name: Start every program once
+        run: |
+          hdiutil attach -quiet -mountpoint /tmp/obsidia out/*.dmg
+          app=/tmp/obsidia/Obsidia.app
+          codesign --verify --deep --strict "$app"
+          "$app/Contents/MacOS/obsidia" --version
+          "$app/Contents/MacOS/obsidia" list
+          for tool in "$app"/Contents/MacOS/tools/*; do "$tool" --version; done
+          hdiutil detach -quiet /tmp/obsidia
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -287,7 +338,7 @@ jobs:
     # release; Obsidia's updater finds it through the API.
     name: Publish release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [test, windows, linux, macos]
+    needs: [test, windows, linux, linux-install, macos]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -321,7 +372,7 @@ jobs:
     # secrets are not configured.
     name: Publish to APT repository
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [test, linux]
+    needs: [test, linux-install]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:

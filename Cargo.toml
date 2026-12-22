@@ -49,10 +49,14 @@ maintainer = "Niklas Linz <niklas.linz@mirranet.de>"
 copyright = "2026, Niklas Linz"
 section = "utils"
 priority = "optional"
-depends = "$auto, libxkbcommon-x11-0, libegl1, libimobiledevice-utils, irecovery, idevicerestore, usbmuxd, ideviceinstaller"
+depends = "$auto, libxkbcommon-x11-0, libegl1, usbmuxd, libirecovery-common"
 extended-description = "Flash, update and restore the firmware of iPhones and iPads."
 assets = [
     ["target/release/obsidia", "usr/bin/", "755"],
+    # from packaging/build-tools.sh
+    ["dist/tools/[ai]*", "usr/lib/obsidia/tools/", "755"],
+    ["dist/tools/VERSIONS.txt", "usr/share/doc/obsidia/tools/", "644"],
+    ["dist/tools/licenses/*", "usr/share/doc/obsidia/tools/", "644"],
     ["packaging/linux/obsidia.desktop", "usr/share/applications/", "644"],
     ["assets/icon-256.png", "usr/share/icons/hicolor/256x256/apps/obsidia.png", "644"],
     ["assets/logo.svg", "usr/share/icons/hicolor/scalable/apps/obsidia.svg", "644"],

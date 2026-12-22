@@ -25,17 +25,16 @@ Otherwise:
      pacman -S mingw-w64-ucrt-x86_64-libimobiledevice mingw-w64-ucrt-x86_64-libirecovery mingw-w64-ucrt-x86_64-idevicerestore
 3. Add C:\\msys64\\ucrt64\\bin to PATH, put the tools into a 'tools' folder next to
    obsidia.exe, or set OBSIDIA_TOOLS to their directory";
-#[cfg(target_os = "macos")]
-pub const INSTALL_HINT: &str =
-    "brew install libimobiledevice libirecovery idevicerestore ideviceinstaller";
-#[cfg(all(unix, not(target_os = "macos")))]
+#[cfg(unix)]
 pub const INSTALL_HINT: &str = "\
-Debian/Ubuntu: sudo apt install libimobiledevice-utils irecovery idevicerestore ideviceinstaller usbmuxd
-Arch:          sudo pacman -S libimobiledevice libirecovery idevicerestore ideviceinstaller usbmuxd";
+The packages on the release page already contain these tools.
+Otherwise build them from the source code of Obsidia:
+     packaging/build-tools.sh dist/tools
+and set OBSIDIA_TOOLS to that folder";
 
 /// Directories searched for the libimobiledevice tools, in order of priority:
-/// `$OBSIDIA_TOOLS`, `<exe dir>/tools`, `<exe dir>`, `$PATH`, and on
-/// Windows the default MSYS2 install locations.
+/// `$OBSIDIA_TOOLS`, the tools of the package, `<exe dir>`, `$PATH`, and the
+/// default folders of MSYS2 and Homebrew.
 fn tool_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     if let Some(d) = std::env::var_os("OBSIDIA_TOOLS") {
@@ -46,6 +45,10 @@ fn tool_dirs() -> Vec<PathBuf> {
         .and_then(|p| p.parent().map(Path::to_path_buf))
     {
         dirs.push(exe_dir.join("tools"));
+        if cfg!(target_os = "linux") {
+            // /usr/bin/obsidia and /usr/lib/obsidia/tools
+            dirs.extend(exe_dir.parent().map(|d| d.join("lib/obsidia/tools")));
+        }
         dirs.push(exe_dir);
     }
     if let Some(path) = std::env::var_os("PATH") {
@@ -102,6 +105,21 @@ pub fn missing_tools() -> Vec<&'static str> {
         .collect()
 }
 
+/// Whether the restore tool is from the time before iOS 16. Since then the
+/// system comes in several parts (cryptexes), and a restore without them
+/// fails half-way. Ubuntu 24.04 and Debian 12 still install such a version.
+pub fn restore_tool_is_old() -> bool {
+    find_tool("idevicerestore")
+        .and_then(|path| std::fs::read(path).ok())
+        .is_some_and(|program| is_old(&program))
+}
+
+/// A script that starts the real program mentions neither.
+fn is_old(program: &[u8]) -> bool {
+    let mentions = |name: &[u8]| program.windows(name.len()).any(|part| part == name);
+    mentions(b"RestoreSEP") && !mentions(b"Cryptex1")
+}
+
 /// Build a `Command` for an external tool. On Windows the tool's directory is
 /// prepended to PATH (so its DLLs are found) and no console window is opened.
 pub fn tool_cmd(name: &str) -> Result<Command> {
@@ -151,12 +169,10 @@ pub fn spawn_error(name: &str, e: std::io::Error) -> anyhow::Error {
     // Windows Smart App Control or an App Control policy refused to run the
     // (unsigned) tool.
     if matches!(code, Some(4551 | 1260)) {
-        return anyhow!(
-            "Windows blocked '{name}' (Smart App Control / App Control policy). \
-             The bundled libimobiledevice tools are not code-signed. Turn off Smart App Control \
-             in Windows Security > App & browser control, or install the tools via MSYS2 \
-             and remove the 'tools' folder next to obsidia.exe. ({e})"
-        );
+        return anyhow!(trf(
+            "Windows has blocked \"{}\": Smart App Control or a policy of your company does not allow programs without a signature. Use Obsidia from the Microsoft Store, or turn off Smart App Control under Windows Security > App & browser control. ({})",
+            &[&name, &e]
+        ));
     }
     // ERROR_VIRUS_INFECTED / ERROR_VIRUS_DELETED
     if matches!(code, Some(225 | 226)) {
@@ -1147,6 +1163,17 @@ pub fn blocking_apple_apps() -> Vec<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recognises_a_restore_tool_from_before_ios_16() {
+        assert!(is_old(
+            b"\x7fELF..BbSkipCache\0RestoreSEP\0RestoreDeviceTree\0"
+        ));
+        assert!(!is_old(b"\x7fELF..RestoreSEP\0Cryptex1,SystemOS\0"));
+        assert!(!is_old(
+            b"#!/bin/sh\nexec /opt/tools/idevicerestore \"$@\"\n"
+        ));
+    }
 
     #[test]
     fn parses_ecids() {

@@ -40,7 +40,7 @@ use clap::Parser;
     about = "Obsidia - iPhone/iPad firmware flashing tool"
 )]
 struct Args {
-    /// UDID or ECID of the target device (needed if several are connected)
+    /// UDID, ECID or serial number of the device (needed if several are connected)
     #[arg(short, long, global = true)]
     udid: Option<String>,
 
