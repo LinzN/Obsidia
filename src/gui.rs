@@ -989,7 +989,7 @@ impl App {
         egui::Frame::new()
             .fill(ORANGE.gamma_multiply(0.14))
             .stroke(Stroke::new(1.0, ORANGE.gamma_multiply(0.6)))
-            .corner_radius(4)
+            .corner_radius(theme::RADIUS)
             .inner_margin(egui::Margin::symmetric(14, 8))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -1033,9 +1033,9 @@ impl App {
         let mut action: Option<&str> = None;
         let busy = self.busy();
         let frame = egui::Frame::new()
-            .fill(Color32::from_rgb(0x1f, 0x33, 0x40))
+            .fill(ACCENT.gamma_multiply(0.12))
             .stroke(Stroke::new(1.0, ACCENT.gamma_multiply(0.35)))
-            .corner_radius(4)
+            .corner_radius(theme::RADIUS)
             .inner_margin(egui::Margin::symmetric(14, 8));
         frame.show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -1393,6 +1393,7 @@ impl App {
                             16.0
                         }))
                         .selected(self.show_downloads)
+                        .frame_when_inactive(active > 0)
                         .min_size(egui::vec2(34.0, 32.0)),
                     )
                     .on_hover_text(if active > 0 {
@@ -1428,7 +1429,7 @@ impl App {
                 .small(),
             );
             if self.scanning {
-                ui.spinner();
+                ui.add(egui::Spinner::new().size(12.0).color(theme::TEXT_WEAK));
             }
             if let Some(job) = &self.job {
                 ui.separator();
@@ -1459,6 +1460,7 @@ impl App {
     /// Version and update state shown under the project card.
     fn version_status(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
             ui.add_space(4.0);
             ui.label(RichText::new(trf("Version {}", &[&updater::CURRENT_VERSION])).small());
             ui.label(RichText::new("·").small().weak());
@@ -1577,14 +1579,14 @@ impl App {
             self.tab = Tab::Toolbox;
         }
 
-        // keep the project card at the bottom of the sidebar
-        const CARD_HEIGHT: f32 = 212.0;
-        let free = ui.available_height() - CARD_HEIGHT;
-        if free > 0.0 {
-            ui.add_space(free);
-        }
+        self.sidebar_footer(ui);
+    }
+
+    /// Project links and version, pinned to the bottom of a sidebar.
+    fn sidebar_footer(&mut self, ui: &mut egui::Ui) {
+        const HEIGHT: f32 = 66.0;
+        ui.add_space((ui.available_height() - HEIGHT).max(0.0));
         project_card(ui);
-        ui.add_space(6.0);
         self.version_status(ui);
     }
 
@@ -1599,7 +1601,7 @@ impl App {
             tr("Smart Flash"),
             tr("Pick a firmware, choose your options on the right and press Flash."),
         );
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if ui.button(tr("\u{e61e} Import Local Firmware")).clicked() {
                 self.import_local_firmware();
             }
@@ -1657,7 +1659,7 @@ impl App {
             tr("Firmware Download"),
             tr("Download firmware for any iPhone or iPad model."),
         );
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let current = self
                 .browse
                 .as_ref()
@@ -2068,8 +2070,7 @@ impl App {
 
         egui::ScrollArea::vertical().show(ui, |ui| {
             ui.columns(2, |cols| {
-                theme::surface(&mut cols[0], Surface::Card, |ui| {
-                    ui.set_width(ui.available_width());
+                column_card(&mut cols[0], |ui| {
                     ui.label(theme::title(tr("Recovery mode"), 16.0));
                     ui.label(
                         RichText::new(tr("Use this first. The screen shows a cable pointing to a computer."))
@@ -2079,8 +2080,7 @@ impl App {
                     ui.add_space(8.0);
                     steps(ui, family.recovery_steps());
                 });
-                theme::surface(&mut cols[1], Surface::Card, |ui| {
-                    ui.set_width(ui.available_width());
+                column_card(&mut cols[1], |ui| {
                     ui.label(theme::title(tr("DFU mode"), 16.0));
                     ui.label(
                         RichText::new(tr("Deepest restore mode - use it when recovery mode does not help. The screen stays black."))
@@ -2559,6 +2559,8 @@ impl App {
         let mut changed = false;
         egui::Window::new(tr("Settings"))
             .open(&mut open)
+            .vscroll(true)
+            .max_height((ctx.content_rect().height() - 140.0).max(300.0))
             .collapsible(false)
             .resizable(false)
             .default_width(480.0)
@@ -2717,7 +2719,7 @@ impl App {
             tr("Local Firmware"),
             tr("Downloaded firmware is reused as long as Apple still signs it."),
         );
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if ui.button(tr("\u{e61e} Import Local Firmware")).clicked() {
                 self.import_local_firmware();
             }
@@ -2737,7 +2739,7 @@ impl App {
             if ui
                 .add_enabled(
                     expired > 0 && !self.busy(),
-                    egui::Button::new(format!("\u{e4a6} Remove expired ({expired})")),
+                    egui::Button::new(trf("\u{e4a6} Remove expired ({})", &[&expired])),
                 )
                 .clicked()
             {
@@ -2784,15 +2786,13 @@ impl App {
             .column(Column::exact(205.0))
             .header(26.0, |mut h| {
                 for t in [tr("File"), tr("Version"), tr("Size"), tr("Status"), ""] {
-                    h.col(|ui| {
-                        ui.label(RichText::new(t).strong());
-                    });
+                    h.col(|ui| table_header(ui, t));
                 }
             })
             .body(|mut body| {
                 for file in &files {
                     let status = self.local_status(file);
-                    body.row(36.0, |mut row| {
+                    body.row(44.0, |mut row| {
                         row.col(|ui| {
                             ui.add(egui::Label::new(file.file_name()).truncate())
                                 .on_hover_text(file.path.display().to_string());
@@ -2810,10 +2810,10 @@ impl App {
                         });
                         row.col(|ui| match status {
                             LocalStatus::Signed => {
-                                ui.label(RichText::new(tr("● Signed")).color(GREEN));
+                                pill(ui, tr("● Signed"), GREEN);
                             }
                             LocalStatus::Expired => {
-                                ui.label(RichText::new(tr("\u{e18a} Expired")).color(RED))
+                                pill(ui, tr("\u{e18a} Expired"), RED)
                                     .on_hover_text(tr("Apple no longer signs this firmware"));
                             }
                             LocalStatus::Checking => {
@@ -2901,77 +2901,102 @@ impl App {
             .device()
             .filter(|d| d.product == product)
             .and_then(|d| d.build.clone());
+        let newest = firmwares
+            .iter()
+            .find(|f| f.signed)
+            .map(|f| f.buildid.clone());
         let mut download = None;
         let mut cancel = None;
         let mut clicked = None;
+
+        // Narrow windows show fewer columns, so that the status and the
+        // download button always stay visible.
+        let width = ui.available_width();
+        let show_released = width >= 705.0;
+        let show_build = width >= 600.0;
 
         let mut table = TableBuilder::new(ui)
             .striped(true)
             .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
             .sense(egui::Sense::click());
         if selectable {
-            table = table.column(Column::exact(28.0));
+            table = table.column(Column::exact(32.0));
+        }
+        table = table.column(Column::exact(if show_released { 126.0 } else { 118.0 }));
+        if show_build {
+            table = table.column(Column::exact(72.0));
+        }
+        if show_released {
+            table = table.column(Column::exact(94.0));
+        }
+        if show_build {
+            table = table.column(Column::exact(74.0));
         }
         table
-            .column(Column::exact(110.0))
-            .column(Column::exact(80.0))
-            .column(Column::exact(92.0))
-            .column(Column::exact(76.0))
-            .column(Column::exact(96.0))
-            .column(Column::remainder().at_least(150.0))
-            .header(26.0, |mut h| {
+            .column(Column::exact(108.0))
+            .column(Column::remainder().at_least(140.0))
+            .header(30.0, |mut h| {
                 if selectable {
                     h.col(|_| {});
                 }
-                for t in [
-                    tr("Version"),
-                    tr("Build"),
-                    tr("Released"),
-                    tr("Size"),
-                    tr("Status"),
-                    tr("Download"),
+                for (t, show) in [
+                    (tr("Version"), true),
+                    (tr("Build"), show_build),
+                    (tr("Released"), show_released),
+                    (tr("Size"), show_build),
+                    (tr("Status"), true),
+                    (tr("Download"), true),
                 ] {
-                    h.col(|ui| {
-                        ui.label(RichText::new(t).strong());
-                    });
+                    if show {
+                        h.col(|ui| table_header(ui, t));
+                    }
                 }
             })
             .body(|mut body| {
                 for fw in &firmwares {
                     let selected =
                         selectable && self.selection == Some(Selection::Firmware(fw.url.clone()));
-                    body.row(38.0, |mut row| {
+                    body.row(46.0, |mut row| {
                         row.set_selected(selected);
                         if selectable {
                             row.col(|ui| {
                                 let (c, t) = if selected {
                                     (ACCENT, "\u{eb08}")
                                 } else {
-                                    (Color32::GRAY, "\u{e18a}")
+                                    (theme::TEXT_WEAK, "\u{e18a}")
                                 };
-                                ui.label(RichText::new(t).color(c).size(16.0));
+                                ui.add_space(8.0);
+                                ui.label(RichText::new(t).color(c).size(17.0));
                             });
                         }
                         row.col(|ui| {
-                            ui.label(RichText::new(&fw.version).strong());
+                            ui.label(theme::title(&fw.version, 14.0));
                             if installed.as_deref() == Some(fw.buildid.as_str()) {
-                                ui.label(RichText::new("installed").small().color(ACCENT));
+                                pill(ui, tr("Installed"), theme::TEXT_WEAK);
+                            } else if newest.as_deref() == Some(fw.buildid.as_str()) {
+                                pill(ui, tr("Latest"), ACCENT);
                             }
                         });
-                        row.col(|ui| {
-                            ui.label(&fw.buildid);
-                        });
-                        row.col(|ui| {
-                            ui.label(fw.release_day());
-                        });
-                        row.col(|ui| {
-                            ui.label(HumanBytes(fw.filesize).to_string());
-                        });
+                        if show_build {
+                            row.col(|ui| {
+                                ui.label(RichText::new(&fw.buildid).weak());
+                            });
+                        }
+                        if show_released {
+                            row.col(|ui| {
+                                ui.label(RichText::new(fw.release_day()).weak());
+                            });
+                        }
+                        if show_build {
+                            row.col(|ui| {
+                                ui.label(RichText::new(HumanBytes(fw.filesize).to_string()).weak());
+                            });
+                        }
                         row.col(|ui| {
                             if fw.signed {
-                                ui.label(RichText::new(tr("● Signed")).color(GREEN));
+                                pill(ui, tr("● Signed"), GREEN);
                             } else {
-                                ui.label(RichText::new(tr("\u{e18a} Not signed")).weak());
+                                pill(ui, tr("\u{e18a} Not signed"), theme::TEXT_WEAK);
                             }
                         });
                         row.col(|ui| {
@@ -2985,7 +3010,8 @@ impl App {
                                         };
                                         ui.add(
                                             egui::ProgressBar::new(frac)
-                                                .desired_width(140.0)
+                                                .desired_width(96.0)
+                                                .fill(ACCENT.gamma_multiply(0.55))
                                                 .show_percentage(),
                                         );
                                         if ui
@@ -3162,10 +3188,10 @@ impl App {
         let Some(dev) = self.device().cloned() else {
             ui.vertical_centered(|ui| {
                 ui.add_space(30.0);
-                device_picture(ui, "iPhone", 150.0, false);
-                ui.add_space(12.0);
-                ui.label(RichText::new(tr("No device")).strong());
-                ui.label(RichText::new(tr("Connect via USB")).weak().small());
+                device_picture(ui, "iPhone", 132.0, false);
+                ui.add_space(14.0);
+                ui.label(theme::title(tr("No device"), 16.0));
+                ui.label(RichText::new(tr("Connect via USB")).weak());
             });
             return;
         };
@@ -3177,16 +3203,54 @@ impl App {
             .unwrap_or(dev.kind())
             .to_string();
 
-        ui.vertical_centered(|ui| {
-            ui.add_space(6.0);
-            device_picture(ui, dev.kind(), 150.0, dev.mode == Mode::Normal);
+        // The Flash button stays visible; everything above it scrolls when the
+        // window is too low.
+        const FOOTER: f32 = 68.0;
+        let height = (ui.available_height() - FOOTER).max(80.0);
+        egui::ScrollArea::vertical()
+            .max_height(height)
+            .auto_shrink([false, false])
+            .show(ui, |ui| self.device_side_details(ui, &dev, &model));
+
+        // Flash button pinned to the bottom of the panel.
+        ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
+            let blocker = self.flash_blocker();
+            let label = if self.busy() {
+                tr("Flashing ...")
+            } else {
+                tr("\u{e2de}  Flash")
+            };
+            let btn = theme::accent_button(label, ACCENT, blocker.is_none())
+                .min_size(egui::vec2(ui.available_width(), 42.0));
+            let resp = ui.add_enabled(blocker.is_none(), btn);
+            let resp = match blocker {
+                Some(reason) => resp.on_disabled_hover_text(reason),
+                None => resp,
+            };
+            if resp.clicked() {
+                self.request_flash();
+            }
+            if let Some(reason) = blocker {
+                ui.label(RichText::new(reason).small().weak());
+            }
         });
-        ui.add_space(10.0);
+    }
+
+    /// Picture, key facts and restore options of the selected device.
+    fn device_side_details(&mut self, ui: &mut egui::Ui, dev: &Device, model: &str) {
+        // In a low window the restore options matter more than the picture.
+        let compact = ui.available_height() < 500.0;
+        if !compact {
+            ui.vertical_centered(|ui| {
+                device_picture(ui, dev.kind(), 132.0, dev.mode == Mode::Normal);
+            });
+            ui.add_space(10.0);
+        }
 
         if self.devices.len() > 1 {
             let devs = self.devices.clone();
             egui::ComboBox::from_id_salt("device_select")
-                .selected_text(&model)
+                .selected_text(model)
                 .width(ui.available_width())
                 .show_ui(ui, |ui| {
                     for d in &devs {
@@ -3201,89 +3265,47 @@ impl App {
                     }
                 });
         } else {
-            ui.label(theme::title(&model, 17.0));
+            ui.vertical_centered(|ui| ui.label(theme::title(model, 18.0)));
         }
         if dev.name != model && dev.name != "-" {
-            ui.label(RichText::new(&dev.name).weak());
+            ui.vertical_centered(|ui| ui.label(RichText::new(&dev.name).weak()));
         }
         ui.add_space(8.0);
 
-        egui::Grid::new("side_info")
-            .num_columns(2)
-            .spacing([14.0, 5.0])
-            .show(ui, |ui| {
-                let mut row = |k: &str, v: String| {
-                    ui.label(RichText::new(k).weak());
-                    ui.label(v);
-                    ui.end_row();
-                };
-                if let Some(s) = &dev.serial {
-                    row(tr("SN"), s.clone());
-                }
-                if let Some(v) = &dev.version {
-                    row(
-                        if dev.kind() == "iPad" {
-                            "iPadOS"
-                        } else {
-                            "iOS"
-                        },
-                        v.clone(),
-                    );
-                }
-                row(tr("Mode"), trf("{} Mode", &[&dev.mode]));
-                if let Some(c) = dev.capacity {
-                    row(tr("Capacity"), HumanBytes(c).to_string());
-                }
-                if let Some(b) = dev.battery {
-                    row(tr("Battery"), format!("{b} %"));
-                }
-            });
+        let mut rows = Vec::new();
+        if let Some(s) = &dev.serial {
+            rows.push((tr("Serial number"), s.clone()));
+        }
+        if let Some(v) = &dev.version {
+            rows.push((os_name(dev), v.clone()));
+        }
+        rows.push((tr("Mode"), trf("{} Mode", &[&dev.mode])));
+        if let Some(c) = dev.capacity.filter(|_| !compact) {
+            rows.push((tr("Capacity"), HumanBytes(c).to_string()));
+        }
+        if let Some(b) = dev.battery {
+            rows.push((tr("Battery"), format!("{b} %")));
+        }
+        info_rows(ui, &rows);
 
-        ui.add_space(14.0);
-        ui.separator();
-        ui.add_space(6.0);
-        ui.label(RichText::new(tr("Keep data or not")).strong());
-        ui.add_space(2.0);
+        ui.add_space(12.0);
+        section_label(ui, tr("Keep data or not"));
         ui.add_enabled_ui(!self.busy(), |ui| {
-            ui.radio_value(&mut self.erase, false, tr("Keep data (update)"));
-            ui.radio_value(&mut self.erase, true, tr("Erase (clean restore)"));
-        });
-        ui.add_space(4.0);
-        ui.label(
-            RichText::new(if self.erase {
-                tr("All data on the device will be deleted.")
-            } else {
-                tr("Apps and data are kept. Not possible for downgrades.")
-            })
-            .small()
-            .weak(),
-        );
-
-        // Flash button pinned to the bottom of the panel.
-        ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
-            ui.add_space(4.0);
-            let blocker = self.flash_blocker();
-            let label = if self.busy() {
-                tr("Flashing ...")
-            } else {
-                tr("\u{e2de}  Flash")
-            };
-            let btn = theme::accent_button(
-                label,
-                if self.erase { ACCENT } else { GREEN },
-                blocker.is_none(),
-            )
-            .min_size(egui::vec2(ui.available_width(), 42.0));
-            let resp = ui.add_enabled(blocker.is_none(), btn);
-            let resp = match blocker {
-                Some(reason) => resp.on_disabled_hover_text(reason),
-                None => resp,
-            };
-            if resp.clicked() {
-                self.request_flash();
+            if option_card(
+                ui,
+                !self.erase,
+                tr("Keep data (update)"),
+                tr("Apps and data are kept. Not possible for downgrades."),
+            ) {
+                self.erase = false;
             }
-            if let Some(reason) = blocker {
-                ui.label(RichText::new(reason).small().weak());
+            if option_card(
+                ui,
+                self.erase,
+                tr("Erase (clean restore)"),
+                tr("All data on the device will be deleted."),
+            ) {
+                self.erase = true;
             }
         });
     }
@@ -3345,62 +3367,48 @@ impl App {
         let dev = dev.clone();
         ui.horizontal_top(|ui| {
             ui.vertical(|ui| {
-                ui.set_width(260.0);
-                ui.add_space(10.0);
+                ui.set_width(210.0);
+                ui.add_space(6.0);
                 ui.vertical_centered(|ui| {
                     device_picture(ui, dev.kind(), 300.0, dev.mode == Mode::Normal)
                 });
             });
             ui.add_space(20.0);
             ui.vertical(|ui| {
-                ui.label(theme::title(model, 26.0));
+                ui.horizontal(|ui| {
+                    ui.label(theme::title(model, 24.0));
+                    ui.add_space(4.0);
+                    mode_badge(ui, &dev.mode);
+                });
                 if dev.name != model && dev.name != "-" {
                     ui.label(RichText::new(&dev.name).weak().size(15.0));
                 }
-                ui.add_space(6.0);
-                mode_badge(ui, &dev.mode);
-                ui.add_space(14.0);
+                ui.add_space(12.0);
                 theme::surface(ui, Surface::Card, |ui| {
-                    ui.set_width(ui.available_width().min(560.0));
-                    egui::Grid::new("device_info")
-                        .num_columns(2)
-                        .spacing([24.0, 8.0])
-                        .show(ui, |ui| {
-                            let mut row = |k: &str, v: String| {
-                                ui.label(RichText::new(k).weak());
-                                ui.label(v);
-                                ui.end_row();
-                            };
-                            row(tr("Model identifier"), dev.product.clone());
-                            if let Some(v) = &dev.version {
-                                row(
-                                    if dev.kind() == "iPad" {
-                                        "iPadOS"
-                                    } else {
-                                        "iOS"
-                                    },
-                                    v.clone(),
-                                );
-                            }
-                            if let Some(b) = &dev.build {
-                                row(tr("Build"), b.clone());
-                            }
-                            if let Some(c) = dev.capacity {
-                                row(tr("Capacity"), HumanBytes(c).to_string());
-                            }
-                            if let Some(b) = dev.battery {
-                                row(tr("Battery"), format!("{b} %"));
-                            }
-                            if let Some(s) = &dev.serial {
-                                row(tr("Serial number"), s.clone());
-                            }
-                            if !dev.ecid.is_empty() {
-                                row("ECID", dev.ecid.clone());
-                            }
-                            if !dev.udid.is_empty() {
-                                row("UDID", dev.udid.clone());
-                            }
-                        });
+                    ui.set_width((ui.available_width() - 44.0).min(620.0));
+                    let mut rows = vec![(tr("Model identifier"), dev.product.clone())];
+                    if let Some(v) = &dev.version {
+                        rows.push((os_name(&dev), v.clone()));
+                    }
+                    if let Some(b) = &dev.build {
+                        rows.push((tr("Build"), b.clone()));
+                    }
+                    if let Some(c) = dev.capacity {
+                        rows.push((tr("Capacity"), HumanBytes(c).to_string()));
+                    }
+                    if let Some(b) = dev.battery {
+                        rows.push((tr("Battery"), format!("{b} %")));
+                    }
+                    if let Some(s) = &dev.serial {
+                        rows.push((tr("Serial number"), s.clone()));
+                    }
+                    if !dev.ecid.is_empty() {
+                        rows.push(("ECID", dev.ecid.clone()));
+                    }
+                    if !dev.udid.is_empty() {
+                        rows.push(("UDID", dev.udid.clone()));
+                    }
+                    info_rows(ui, &rows);
                 });
                 ui.add_space(14.0);
                 ui.horizontal(|ui| {
@@ -3496,24 +3504,27 @@ impl App {
         let width = ui.available_width() - ui.spacing().scroll.bar_width - 12.0;
         let side_by_side = width >= 2.0 * (280.0 + frame) + GAP;
         let card_w = if side_by_side {
-            ((width - GAP) / 2.0 - frame).min(520.0)
+            (width - GAP) / 2.0 - frame
         } else {
             (width - frame).min(560.0)
         };
         let battery = |ui: &mut egui::Ui| {
             theme::surface(ui, Surface::Card, |ui| {
                 ui.set_width(card_w);
+                ui.spacing_mut().item_spacing.x = 8.0;
                 ui.vertical(|ui| battery_card(ui, report.battery.as_ref()));
             });
         };
         let hardware = |ui: &mut egui::Ui| {
             theme::surface(ui, Surface::Card, |ui| {
                 ui.set_width(card_w);
+                ui.spacing_mut().item_spacing.x = 8.0;
                 ui.vertical(|ui| hardware_card(ui, &report));
             });
         };
         if side_by_side {
             ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
                 battery(ui);
                 ui.add_space(GAP);
                 hardware(ui);
@@ -3606,8 +3617,8 @@ impl App {
         let normal = dev.as_ref().is_some_and(|d| d.mode == Mode::Normal);
         let in_recovery = dev.as_ref().is_some_and(|d| d.mode != Mode::Normal);
 
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(14.0, 14.0);
+        section_label(ui, tr("Device"));
+        tile_grid(ui, |ui| {
             if tool_tile(
                 ui,
                 "\u{e248}",
@@ -3639,6 +3650,33 @@ impl App {
             ) {
                 self.start_exit_recovery();
             }
+        });
+        ui.add_space(14.0);
+        section_label(ui, tr("Guides"));
+        tile_grid(ui, |ui| {
+            if tool_tile(
+                ui,
+                "\u{e3d0}",
+                tr("DFU Assistant"),
+                tr("Timed guide into DFU mode"),
+                true,
+            ) {
+                self.open_dfu_assistant(None);
+            }
+            if tool_tile(
+                ui,
+                "\u{e0e6}",
+                tr("Recovery & DFU"),
+                tr("Step-by-step guides"),
+                true,
+            ) {
+                self.tab = Tab::Flash;
+                self.page = FlashPage::Guide;
+            }
+        });
+        ui.add_space(14.0);
+        section_label(ui, tr("Folders & log"));
+        tile_grid(ui, |ui| {
             if tool_tile(
                 ui,
                 "\u{e256}",
@@ -3664,6 +3702,19 @@ impl App {
             if tool_tile(ui, "\u{e2f2}", tr("Log"), tr("Show the activity log"), true) {
                 self.show_log = true;
             }
+        });
+        ui.add_space(14.0);
+        section_label(ui, "Obsidia");
+        tile_grid(ui, |ui| {
+            if tool_tile(
+                ui,
+                "\u{e270}",
+                tr("Settings"),
+                tr("Auto-clean, updates, folders"),
+                true,
+            ) {
+                self.show_settings = true;
+            }
             let checking = matches!(self.update, Some(UpdateState::Checking));
             if !updater::store_managed()
                 && tool_tile(
@@ -3676,25 +3727,6 @@ impl App {
             {
                 self.update_dismissed = false;
                 self.check_for_updates(true);
-            }
-            if tool_tile(
-                ui,
-                "\u{e3d0}",
-                tr("DFU Assistant"),
-                tr("Timed guide into DFU mode"),
-                true,
-            ) {
-                self.open_dfu_assistant(None);
-            }
-            if tool_tile(
-                ui,
-                "\u{e0e6}",
-                tr("Recovery & DFU"),
-                tr("Step-by-step guides"),
-                true,
-            ) {
-                self.tab = Tab::Flash;
-                self.page = FlashPage::Guide;
             }
             if drivers::supported()
                 && tool_tile(
@@ -3715,15 +3747,6 @@ impl App {
                 true,
             ) {
                 self.show_about = true;
-            }
-            if tool_tile(
-                ui,
-                "\u{e270}",
-                tr("Settings"),
-                tr("Auto-clean, updates, folders"),
-                true,
-            ) {
-                self.show_settings = true;
             }
         });
 
@@ -4052,33 +4075,183 @@ fn tab_button(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
     resp
 }
 
-/// Navigation view item with the accent indicator on the left.
+/// Navigation item: `label` is "icon  text". The active item is tinted and
+/// marked on the left.
 fn nav_button(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
-    let text = RichText::new(label).size(14.0);
-    let fill = if active {
-        Color32::from_white_alpha(14)
-    } else {
-        Color32::TRANSPARENT
-    };
-    let resp = ui.add(
-        egui::Button::new(text)
-            .fill(fill)
-            .stroke(Stroke::NONE)
-            .corner_radius(4)
-            .min_size(egui::vec2(ui.available_width(), 36.0)),
-    );
-    if active {
-        let r = resp.rect;
-        ui.painter().rect_filled(
-            egui::Rect::from_min_size(
-                r.left_top() + egui::vec2(0.0, 10.0),
-                egui::vec2(3.0, r.height() - 20.0),
-            ),
-            1.5,
-            ACCENT,
+    let (icon, text) = label.split_once("  ").unwrap_or(("", label));
+    let (rect, resp) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 36.0), egui::Sense::click());
+    resp.widget_info(|| {
+        egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), active, text)
+    });
+    let hovered = resp.hovered();
+    let p = ui.painter();
+    if active || hovered {
+        p.rect_filled(
+            rect,
+            theme::RADIUS,
+            if active {
+                ACCENT.gamma_multiply(0.12)
+            } else {
+                Color32::from_white_alpha(8)
+            },
         );
     }
+    focus_ring(ui, &resp, theme::RADIUS);
+    if active {
+        let bar = egui::Rect::from_center_size(
+            egui::pos2(rect.left() + 1.5, rect.center().y),
+            egui::vec2(3.0, 16.0),
+        );
+        p.rect_filled(bar, 1.5, ACCENT);
+    }
+    p.text(
+        egui::pos2(rect.left() + 24.0, rect.center().y),
+        egui::Align2::CENTER_CENTER,
+        icon,
+        egui::FontId::proportional(17.0),
+        if active { ACCENT } else { theme::TEXT_WEAK },
+    );
+    p.text(
+        egui::pos2(rect.left() + 44.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        text,
+        egui::FontId::proportional(14.0),
+        theme::TEXT,
+    );
     resp
+}
+
+/// Outline for custom-painted controls with keyboard focus.
+fn focus_ring(ui: &egui::Ui, resp: &egui::Response, radius: u8) {
+    if resp.has_focus() {
+        ui.painter().rect_stroke(
+            resp.rect,
+            radius,
+            Stroke::new(1.5, ACCENT),
+            egui::StrokeKind::Inside,
+        );
+    }
+}
+
+/// Small tinted label, e.g. for a status. A leading "●" is drawn as text.
+fn pill(ui: &mut egui::Ui, text: &str, color: Color32) -> egui::Response {
+    let galley =
+        ui.painter()
+            .layout_no_wrap(text.to_string(), egui::FontId::proportional(12.0), color);
+    let (rect, resp) =
+        ui.allocate_exact_size(galley.size() + egui::vec2(16.0, 6.0), egui::Sense::hover());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, text));
+    ui.painter()
+        .rect_filled(rect, rect.height() / 2.0, color.gamma_multiply(0.14));
+    ui.painter()
+        .galley(rect.center() - galley.size() / 2.0, galley, color);
+    resp
+}
+
+fn table_header(ui: &mut egui::Ui, text: &str) {
+    ui.label(RichText::new(text).size(12.0).weak());
+}
+
+fn os_name(dev: &Device) -> &'static str {
+    if dev.kind() == "iPad" {
+        "iPadOS"
+    } else {
+        "iOS"
+    }
+}
+
+/// Key/value list with the values on the right and hairlines in between.
+fn info_rows(ui: &mut egui::Ui, rows: &[(&str, String)]) {
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        for (i, (key, value)) in rows.iter().enumerate() {
+            let row = ui.horizontal(|ui| {
+                ui.label(RichText::new(*key).weak());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.add(egui::Label::new(value).truncate());
+                });
+            });
+            if i > 0 {
+                let r = row.response.rect;
+                ui.painter().hline(
+                    r.x_range(),
+                    r.top(),
+                    Stroke::new(1.0, Color32::from_white_alpha(9)),
+                );
+            }
+        }
+    });
+}
+
+/// Radio option as a card with a title and an explanation. Returns true when
+/// it was clicked.
+fn option_card(ui: &mut egui::Ui, selected: bool, title: &str, text: &str) -> bool {
+    let width = ui.available_width();
+    let text_width = width - 50.0;
+    let title_g = ui.painter().layout(
+        title.to_string(),
+        egui::FontId::proportional(14.0),
+        theme::TEXT,
+        text_width,
+    );
+    let text_g = ui.painter().layout(
+        text.to_string(),
+        egui::FontId::proportional(12.0),
+        theme::TEXT_WEAK,
+        text_width,
+    );
+    let height = title_g.size().y + text_g.size().y + 22.0;
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
+    resp.widget_info(|| {
+        egui::WidgetInfo::selected(egui::Role::RadioButton, ui.is_enabled(), selected, title)
+    });
+    let (fill, stroke) = if selected {
+        (ACCENT.gamma_multiply(0.10), ACCENT.gamma_multiply(0.65))
+    } else if resp.hovered() {
+        (Color32::from_white_alpha(10), Color32::from_white_alpha(30))
+    } else {
+        (Color32::from_white_alpha(5), Color32::from_white_alpha(14))
+    };
+    let p = ui.painter();
+    p.rect(
+        rect,
+        theme::RADIUS,
+        fill,
+        Stroke::new(1.0, stroke),
+        egui::StrokeKind::Inside,
+    );
+    let dot = egui::pos2(
+        rect.left() + 21.0,
+        rect.top() + 10.0 + title_g.size().y / 2.0,
+    );
+    if selected {
+        p.circle_stroke(dot, 7.0, Stroke::new(1.5, ACCENT));
+        p.circle_filled(dot, 3.5, ACCENT);
+    } else {
+        p.circle_stroke(dot, 7.0, Stroke::new(1.5, theme::TEXT_WEAK));
+    }
+    let pos = rect.left_top() + egui::vec2(38.0, 10.0);
+    let title_h = title_g.size().y;
+    p.galley(pos, title_g, theme::TEXT);
+    p.galley(
+        pos + egui::vec2(0.0, title_h + 2.0),
+        text_g,
+        theme::TEXT_WEAK,
+    );
+    focus_ring(ui, &resp, theme::RADIUS);
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .clicked()
+}
+
+/// Card inside `ui.columns`, whose justified layout would stretch the text.
+fn column_card(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+    ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+        theme::surface(ui, Surface::Card, |ui| {
+            ui.set_width(ui.available_width());
+            add(ui);
+        });
+    });
 }
 
 fn link(ui: &mut egui::Ui, text: &str, url: &str) {
@@ -4095,13 +4268,12 @@ fn link(ui: &mut egui::Ui, text: &str, url: &str) {
 
 fn section_label(ui: &mut egui::Ui, text: &str) {
     ui.add_space(4.0);
-    ui.label(RichText::new(text).size(11.0).weak());
+    ui.label(theme::title(text, 12.0).color(theme::TEXT_WEAK));
     ui.add_space(2.0);
 }
 
 fn page_title(ui: &mut egui::Ui, title: &str, subtitle: &str) {
-    ui.label(theme::title(title, 20.0));
-    ui.add_space(2.0);
+    ui.label(theme::title(title, 22.0));
     ui.label(RichText::new(subtitle).weak());
     ui.add_space(14.0);
 }
@@ -4120,56 +4292,95 @@ fn empty_state(ui: &mut egui::Ui, icon: &str, title: &str, text: &str, error: Op
     });
 }
 
-/// Large clickable tile for the Toolbox tab. Returns true when clicked.
+const TILE_GAP: f32 = 12.0;
+
+/// Wrapping grid for [`tool_tile`]s, which share the full width.
+fn tile_grid(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(TILE_GAP, TILE_GAP);
+        add(ui);
+    });
+}
+
+/// Large clickable tile inside a [`tile_grid`]. Returns true when clicked.
 fn tool_tile(ui: &mut egui::Ui, icon: &str, title: &str, text: &str, enabled: bool) -> bool {
-    let size = egui::vec2(190.0, 120.0);
+    const PAD: f32 = 14.0;
+    const ICON: f32 = 40.0;
+    let total = ui.max_rect().width();
+    let columns = ((total + TILE_GAP) / (270.0 + TILE_GAP))
+        .floor()
+        .clamp(1.0, 3.0);
+    let width = ((total - (columns - 1.0) * TILE_GAP) / columns).floor() - 1.0;
     let (rect, resp) = ui.allocate_exact_size(
-        size,
+        egui::vec2(width, 72.0),
         if enabled {
             egui::Sense::click()
         } else {
             egui::Sense::hover()
         },
     );
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, title));
     let hovered = enabled && resp.hovered();
-    let fill = Color32::from_white_alpha(if hovered { 22 } else { 10 });
-    let stroke = Color32::from_white_alpha(if hovered { 60 } else { 28 });
-    ui.painter().rect(
+    let p = ui.painter();
+    p.rect(
         rect,
-        16.0,
-        fill,
-        Stroke::new(1.0, stroke),
+        theme::RADIUS_CARD,
+        Color32::from_white_alpha(if hovered { 14 } else { 6 }),
+        Stroke::new(
+            1.0,
+            Color32::from_white_alpha(if hovered { 36 } else { 12 }),
+        ),
         egui::StrokeKind::Inside,
     );
-    let alpha = if enabled { 255 } else { 90 };
-    let text_color = Color32::from_white_alpha(alpha);
-    ui.painter().text(
-        rect.left_top() + egui::vec2(18.0, 18.0),
-        egui::Align2::LEFT_TOP,
+    let fade = if enabled { 1.0 } else { 0.4 };
+    let icon_color = if enabled { ACCENT } else { theme::TEXT_WEAK };
+    let icon_rect = egui::Rect::from_min_size(
+        egui::pos2(rect.left() + PAD, rect.center().y - ICON / 2.0),
+        egui::vec2(ICON, ICON),
+    );
+    p.rect_filled(
+        icon_rect,
+        theme::RADIUS,
+        icon_color.gamma_multiply(0.12 * fade),
+    );
+    p.text(
+        icon_rect.center(),
+        egui::Align2::CENTER_CENTER,
         icon,
-        egui::FontId::proportional(28.0),
-        if enabled { ACCENT } else { text_color },
+        egui::FontId::proportional(22.0),
+        icon_color.gamma_multiply(fade),
     );
-    ui.painter().text(
-        rect.left_top() + egui::vec2(18.0, 64.0),
-        egui::Align2::LEFT_TOP,
-        title,
-        egui::FontId::proportional(15.0),
-        text_color,
+    let left = icon_rect.right() + 12.0;
+    let line = |text: &str, size: f32, color: Color32| {
+        let mut job = egui::text::LayoutJob::simple_singleline(
+            text.to_string(),
+            egui::FontId::proportional(size),
+            color.gamma_multiply(fade),
+        );
+        job.wrap = egui::text::TextWrapping::truncate_at_width(rect.right() - PAD - left);
+        ui.painter().layout_job(job)
+    };
+    let title_g = line(title, 14.5, theme::TEXT);
+    let text_g = line(text, 12.0, theme::TEXT_WEAK);
+    let top = rect.center().y - (title_g.size().y + 2.0 + text_g.size().y) / 2.0;
+    let title_h = title_g.size().y;
+    let truncated = text_g.elided;
+    p.galley(egui::pos2(left, top), title_g, theme::TEXT);
+    p.galley(
+        egui::pos2(left, top + title_h + 2.0),
+        text_g,
+        theme::TEXT_WEAK,
     );
-    ui.painter().text(
-        rect.left_top() + egui::vec2(18.0, 86.0),
-        egui::Align2::LEFT_TOP,
-        text,
-        egui::FontId::proportional(11.5),
-        Color32::from_white_alpha(alpha / 2),
-    );
-    if enabled {
-        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-            .clicked()
+    focus_ring(ui, &resp, theme::RADIUS_CARD);
+    let resp = if truncated {
+        resp.on_hover_text(text)
     } else {
-        false
-    }
+        resp
+    };
+    enabled
+        && resp
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .clicked()
 }
 
 /// Draw a stylized iPhone / iPad of the given height.
@@ -4253,19 +4464,9 @@ fn mode_badge(ui: &mut egui::Ui, mode: &Mode) {
         Mode::Normal => GREEN,
         Mode::Recovery => ORANGE,
         Mode::Dfu => RED,
-        Mode::Other(_) => Color32::GRAY,
+        Mode::Other(_) => theme::TEXT_WEAK,
     };
-    egui::Frame::new()
-        .fill(color.gamma_multiply(0.22))
-        .corner_radius(10.0)
-        .inner_margin(egui::Margin::symmetric(8, 2))
-        .show(ui, |ui| {
-            ui.label(
-                RichText::new(format!("● {}", trf("{} Mode", &[mode])))
-                    .color(color)
-                    .small(),
-            );
-        });
+    pill(ui, &format!("● {}", trf("{} Mode", &[mode])), color);
 }
 
 fn file_name(path: &Path) -> String {
@@ -4465,7 +4666,7 @@ fn steps(ui: &mut egui::Ui, steps: &[&'static str]) {
         ui.horizontal_top(|ui| {
             let (rect, _) = ui.allocate_exact_size(egui::vec2(22.0, 22.0), egui::Sense::hover());
             ui.painter()
-                .circle_filled(rect.center(), 10.0, Color32::from_white_alpha(18));
+                .circle_filled(rect.center(), 11.0, ACCENT.gamma_multiply(0.14));
             ui.painter().text(
                 rect.center(),
                 egui::Align2::CENTER_CENTER,
@@ -4586,57 +4787,34 @@ fn preflight(ipsw: &Path) -> anyhow::Result<()> {
 /// Card at the bottom of the sidebar that marks Obsidia as a MirraNET
 /// open-source project.
 fn project_card(ui: &mut egui::Ui) {
-    theme::surface(ui, Surface::Card, |ui| {
-        ui.set_width(ui.available_width());
-        project_card_content(ui);
-    });
-}
-
-fn project_card_content(ui: &mut egui::Ui) {
-    {
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(icons::SEAL_CHECK).color(GREEN).size(16.0));
-            ui.label(RichText::new(tr("Open source")).strong());
+    ui.horizontal(|ui| {
+        ui.add_space(4.0);
+        ui.label(RichText::new(icons::SEAL_CHECK).color(GREEN).size(16.0));
+        ui.label(RichText::new(tr("Open source")).weak())
+            .on_hover_text(tr(
+                "Free software by the MirraNET organization, MIT licensed.",
+            ));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            for (icon, hint, url) in [
+                (icons::GLOBE, "MirraNET.de", MIRRANET_URL),
+                (icons::GITHUB_LOGO, tr("View on GitHub"), GITHUB_URL),
+            ] {
+                if header_button(ui, icon, hint).clicked() {
+                    ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+                }
+            }
         });
-        ui.add(
-            egui::Label::new(
-                RichText::new(tr(
-                    "Free software by the MirraNET organization, MIT licensed.",
-                ))
-                .small()
-                .weak(),
-            )
-            .wrap(),
-        );
-        ui.add_space(6.0);
-        let width = ui.available_width();
-        if ui
-            .add(
-                egui::Button::new(format!("{}  {}", icons::GITHUB_LOGO, tr("View on GitHub")))
-                    .min_size(egui::vec2(width, 28.0)),
-            )
-            .on_hover_text(GITHUB_URL)
-            .clicked()
-        {
-            ui.ctx().open_url(egui::OpenUrl::new_tab(GITHUB_URL));
-        }
-        if ui
-            .add(
-                egui::Button::new(format!("{}  MirraNET.de", icons::GLOBE))
-                    .min_size(egui::vec2(width, 28.0)),
-            )
-            .on_hover_text(MIRRANET_URL)
-            .clicked()
-        {
-            ui.ctx().open_url(egui::OpenUrl::new_tab(MIRRANET_URL));
-        }
-    }
+    });
 }
 
 /// Square icon button for the header toolbar.
 fn header_button(ui: &mut egui::Ui, icon: &str, tooltip: &str) -> egui::Response {
-    ui.add(egui::Button::new(RichText::new(icon).size(16.0)).min_size(egui::vec2(34.0, 32.0)))
-        .on_hover_text(tooltip)
+    ui.add(
+        egui::Button::new(RichText::new(icon).size(17.0))
+            .frame_when_inactive(false)
+            .min_size(egui::vec2(34.0, 32.0)),
+    )
+    .on_hover_text(tooltip)
 }
 
 fn battery_card(ui: &mut egui::Ui, battery: Option<&diagnostics::Battery>) {
@@ -4685,36 +4863,29 @@ fn battery_card(ui: &mut egui::Ui, battery: Option<&diagnostics::Battery>) {
         );
         ui.add_space(8.0);
     }
-    egui::Grid::new("battery_grid")
-        .num_columns(2)
-        .spacing([24.0, 6.0])
-        .show(ui, |ui| {
-            let mut row = |k: &str, v: String| {
-                ui.label(RichText::new(k).weak());
-                ui.label(v);
-                ui.end_row();
-            };
-            if let Some(c) = b.cycles {
-                row(tr("Charge cycles"), c.to_string());
-            }
-            match (b.full_capacity, b.design_capacity) {
-                (Some(f), Some(d)) => row(tr("Capacity"), trf("{} of {} mAh", &[&f, &d])),
-                (None, Some(d)) => row(tr("Design capacity"), format!("{d} mAh")),
-                _ => {}
-            }
-            if let Some(l) = b.level {
-                row(tr("Charge level"), format!("{l} %"));
-            }
-            if let Some(t) = b.temperature {
-                row(tr("Temperature"), format!("{t:.1} °C"));
-            }
-            if let Some(v) = b.voltage {
-                row(tr("Voltage"), format!("{v:.2} V"));
-            }
-            if let Some(sn) = &b.serial {
-                row(tr("Battery serial"), sn.clone());
-            }
-        });
+    let mut rows = Vec::new();
+    let mut row = |k: &'static str, v: String| rows.push((k, v));
+    if let Some(c) = b.cycles {
+        row(tr("Charge cycles"), c.to_string());
+    }
+    match (b.full_capacity, b.design_capacity) {
+        (Some(f), Some(d)) => row(tr("Capacity"), trf("{} of {} mAh", &[&f, &d])),
+        (None, Some(d)) => row(tr("Design capacity"), format!("{d} mAh")),
+        _ => {}
+    }
+    if let Some(l) = b.level {
+        row(tr("Charge level"), format!("{l} %"));
+    }
+    if let Some(t) = b.temperature {
+        row(tr("Temperature"), format!("{t:.1} °C"));
+    }
+    if let Some(v) = b.voltage {
+        row(tr("Voltage"), format!("{v:.2} V"));
+    }
+    if let Some(sn) = &b.serial {
+        row(tr("Battery serial"), sn.clone());
+    }
+    info_rows(ui, &rows);
     ui.add_space(6.0);
     ui.label(
         RichText::new(tr(
@@ -4726,7 +4897,7 @@ fn battery_card(ui: &mut egui::Ui, battery: Option<&diagnostics::Battery>) {
 }
 
 fn hardware_card(ui: &mut egui::Ui, report: &Report) {
-    ui.label(RichText::new(tr("\u{e610}  Hardware")).strong());
+    ui.horizontal(|ui| ui.label(RichText::new(tr("\u{e610}  Hardware")).strong()));
     ui.add_space(8.0);
     if let (Some(total), Some(free)) = (report.storage_total, report.storage_free) {
         let used = total.saturating_sub(free);
@@ -4739,19 +4910,19 @@ fn hardware_card(ui: &mut egui::Ui, report: &Report) {
                 ));
             });
         });
-        ui.add(egui::ProgressBar::new(used as f32 / total.max(1) as f32).desired_height(6.0));
+        ui.add(
+            egui::ProgressBar::new(used as f32 / total.max(1) as f32)
+                .desired_height(6.0)
+                .fill(ACCENT),
+        );
         ui.add_space(8.0);
     }
-    egui::Grid::new("hardware_grid")
-        .num_columns(2)
-        .spacing([24.0, 6.0])
-        .show(ui, |ui| {
-            for (k, v) in &report.hardware {
-                ui.label(RichText::new(tr(k)).weak());
-                ui.label(v);
-                ui.end_row();
-            }
-        });
+    let rows: Vec<_> = report
+        .hardware
+        .iter()
+        .map(|(k, v)| (tr(k), v.clone()))
+        .collect();
+    info_rows(ui, &rows);
 }
 
 /// "4:05" or "1:02:03".

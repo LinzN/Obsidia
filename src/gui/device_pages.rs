@@ -62,14 +62,7 @@ impl App {
                 }
             }
         }
-        const CARD_HEIGHT: f32 = 212.0;
-        let free = ui.available_height() - CARD_HEIGHT;
-        if free > 0.0 {
-            ui.add_space(free);
-        }
-        project_card(ui);
-        ui.add_space(6.0);
-        self.version_status(ui);
+        self.sidebar_footer(ui);
     }
 
     pub(super) fn device_content(&mut self, ui: &mut egui::Ui) {
@@ -244,6 +237,7 @@ impl App {
         let mut delete = None;
         TableBuilder::new(ui)
             .striped(true)
+            .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
             .column(Column::remainder().at_least(160.0))
             .column(Column::auto().at_least(90.0))
             .column(Column::auto().at_least(130.0))
@@ -251,16 +245,16 @@ impl App {
             .column(Column::auto().at_least(220.0))
             .header(26.0, |mut h| {
                 for t in [tr("Device"), "iOS", tr("Date (UTC)"), tr("Size"), ""] {
-                    h.col(|ui| {
-                        ui.label(RichText::new(t).weak());
-                    });
+                    h.col(|ui| table_header(ui, t));
                 }
             })
             .body(|body| {
-                body.rows(40.0, list.len(), |mut row| {
+                body.rows(52.0, list.len(), |mut row| {
                     let b = &list[row.index()];
                     row.col(|ui| {
                         ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 1.0;
+                            ui.add_space(7.0);
                             let lock = if b.encrypted { "\u{e2fe} " } else { "" };
                             ui.label(format!("{lock}{}", b.device_name));
                             ui.label(
@@ -607,22 +601,23 @@ impl App {
         let mut remove = None;
         TableBuilder::new(ui)
             .striped(true)
+            .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
             .column(Column::remainder().at_least(200.0))
             .column(Column::auto().at_least(80.0))
             .column(Column::auto().at_least(90.0))
             .column(Column::auto().at_least(150.0))
             .header(26.0, |mut h| {
                 for t in [tr("App"), tr("Version"), tr("Size"), ""] {
-                    h.col(|ui| {
-                        ui.label(RichText::new(t).weak());
-                    });
+                    h.col(|ui| table_header(ui, t));
                 }
             })
             .body(|body| {
-                body.rows(40.0, shown.len(), |mut row| {
+                body.rows(52.0, shown.len(), |mut row| {
                     let a = shown[row.index()];
                     row.col(|ui| {
                         ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 1.0;
+                            ui.add_space(7.0);
                             ui.label(&a.name);
                             ui.label(RichText::new(&a.bundle_id).small().weak());
                         });
@@ -709,8 +704,7 @@ impl App {
             return;
         };
         let busy = self.busy();
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(14.0, 14.0);
+        tile_grid(ui, |ui| {
             if tool_tile(
                 ui,
                 "\u{e2ca}",
