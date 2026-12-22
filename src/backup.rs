@@ -206,7 +206,7 @@ pub fn restore(
     report: &Report,
 ) -> Result<()> {
     let Some(root) = backup.dir.parent() else {
-        bail!("invalid backup folder");
+        bail!(tr("This backup is incomplete and can't be restored."));
     };
     if !is_complete(&backup.dir) {
         bail!(tr("This backup is incomplete and can't be restored."));
@@ -283,7 +283,7 @@ pub fn set_encryption(
 pub fn delete(backup: &BackupInfo) -> Result<()> {
     // only ever remove a folder that really is a backup
     if !backup.dir.join("Info.plist").is_file() {
-        bail!("{} is not a backup folder", backup.dir.display());
+        bail!(trf("{} is not a backup.", &[&backup.dir.display()]));
     }
     std::fs::remove_dir_all(&backup.dir).map_err(|e| write_error(e, &backup.dir))
 }

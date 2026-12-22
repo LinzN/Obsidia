@@ -1,7 +1,7 @@
 //! User settings, stored as JSON in the config folder.
 
 use crate::download::write_error;
-use crate::i18n::trf;
+use crate::i18n::{tr, trf};
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -76,7 +76,7 @@ impl Settings {
     }
 
     pub fn save(&self) -> Result<()> {
-        let path = path().ok_or_else(|| anyhow!("no config directory available"))?;
+        let path = path().ok_or_else(|| anyhow!(tr("Your user folder could not be found.")))?;
         self.save_to(&path)
     }
 

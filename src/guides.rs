@@ -245,4 +245,19 @@ mod tests {
         assert_eq!(Family::from_product("iPad7,11"), Some(Family::IPadHome));
         assert_eq!(Family::from_product("Watch6,1"), None);
     }
+
+    #[test]
+    fn guides_are_translated() {
+        for family in Family::ALL {
+            let phases = family.dfu_timeline().iter();
+            let texts = [family.label(), family.force_restart()]
+                .into_iter()
+                .chain(family.recovery_steps().iter().copied())
+                .chain(family.dfu_steps().iter().copied())
+                .chain(phases.flat_map(|p| p.hint.into_iter().chain([p.text])));
+            for text in texts {
+                assert!(crate::i18n::is_translated(text), "{text}");
+            }
+        }
+    }
 }

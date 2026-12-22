@@ -10,7 +10,7 @@ use crate::download::{self, net_error, write_error};
 use crate::firmware;
 use crate::i18n::{tr, trf};
 use crate::system;
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, bail, Result};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
@@ -339,7 +339,11 @@ fn expected_checksum(url: &str, file_name: &str) -> Result<String> {
         })
         .find(|(_, name)| *name == file_name)
         .map(|(hash, _)| hash.to_string())
-        .ok_or_else(|| anyhow!("{file_name} is not listed in SHA256SUMS"))
+        .ok_or_else(|| {
+            anyhow!(tr(
+                "This release has no checksums, so it can't be verified."
+            ))
+        })
 }
 
 /// What has to happen after [`install`].
@@ -360,14 +364,14 @@ pub fn install(path: &Path) -> Result<Installed> {
             .arg("/passive")
             .arg("/norestart")
             .spawn()
-            .context("could not start msiexec")?;
+            .map_err(|e| device::spawn_error("msiexec", e))?;
         return Ok(Installed::Close);
     }
     if cfg!(target_os = "macos") {
         system::command("open")
             .arg(path)
             .spawn()
-            .context("could not open the disk image")?;
+            .map_err(|e| device::spawn_error("open", e))?;
         return Ok(Installed::Close);
     }
     if !can_install() {

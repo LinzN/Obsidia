@@ -140,7 +140,6 @@ const DE: &[(&str, &str)] = &[
     ("Choose firmware folder", "Firmware-Ordner wählen"),
     ("Classic drivers", "Klassische Treiber"),
     ("Classic iTunes USB drivers", "Klassische iTunes-USB-Treiber"),
-    ("Cleanup", "Aufräumen"),
     ("Clear", "Leeren"),
     ("Click to try again", "Klicken, um es erneut zu versuchen"),
     ("Close", "Schließen"),
@@ -166,7 +165,6 @@ const DE: &[(&str, &str)] = &[
     ("DFU mode", "DFU-Modus"),
     ("DFU mode detected", "DFU-Modus erkannt"),
     ("DFU mode not detected", "DFU-Modus nicht erkannt"),
-    ("Date (UTC)", "Datum (UTC)"),
     ("Deepest restore mode - use it when recovery mode does not help. The screen stays black.", "Tiefster Wiederherstellungsmodus – wenn der Recovery-Modus nicht hilft. Der Bildschirm bleibt schwarz."),
     ("Delete", "Löschen"),
     ("Delete backup", "Backup löschen"),
@@ -178,7 +176,6 @@ const DE: &[(&str, &str)] = &[
     ("Device is entering recovery mode.", "Das Gerät wechselt in den Recovery-Modus."),
     ("Device is in recovery or DFU mode", "Gerät ist im Recovery- oder DFU-Modus"),
     ("Device:", "Gerät:"),
-    ("Disabled by your administrator (policy or OBSIDIA_NO_UPDATE_CHECK).", "Von Ihrem Administrator deaktiviert (Richtlinie oder OBSIDIA_NO_UPDATE_CHECK)."),
     ("Dismiss", "Ausblenden"),
     ("Do not disconnect the device until it has rebooted.", "Gerät nicht trennen, bis es neu gestartet ist."),
     ("Do not disconnect the device.", "Gerät nicht trennen."),
@@ -215,9 +212,7 @@ const DE: &[(&str, &str)] = &[
     ("Flashing ...", "Wird geflasht …"),
     ("Flashing completed successfully - the device will now reboot.", "Flashen erfolgreich abgeschlossen – das Gerät startet jetzt neu."),
     ("Flashing failed", "Flashen fehlgeschlagen"),
-    ("Folders", "Ordner"),
     ("Force restart the device into recovery mode - Obsidia continues automatically", "Gerät erzwungen in den Recovery-Modus neu starten – Obsidia macht automatisch weiter"),
-    ("Force restart the device into recovery mode.", "Gerät erzwungen in den Recovery-Modus neu starten."),
     ("Free software by the MirraNET organization, MIT licensed.", "Freie Software der MirraNET-Organisation, MIT-Lizenz."),
     ("Get ready ...", "Bereit machen …"),
     ("Good condition", "Guter Zustand"),
@@ -260,7 +255,6 @@ const DE: &[(&str, &str)] = &[
     ("Not affiliated with or endorsed by Apple Inc.", "Nicht mit Apple Inc. verbunden oder von Apple unterstützt."),
     ("Not installed", "Nicht installiert"),
     ("Obsidia downloads the official installer from apple.com, checks Apple's signature and installs only Apple Mobile Device Support - not iTunes itself.", "Obsidia lädt den offiziellen Installer von apple.com, prüft Apples Signatur und installiert nur Apple Mobile Device Support – nicht iTunes selbst."),
-    ("Obsidia is installed from the Microsoft Store, which keeps it up to date.", "Obsidia ist aus dem Microsoft Store installiert, der es aktuell hält."),
     ("Obsidia is up to date.", "Obsidia ist auf dem neuesten Stand."),
     ("Open", "Öffnen"),
     ("Open folder", "Ordner öffnen"),
@@ -299,7 +293,6 @@ const DE: &[(&str, &str)] = &[
     ("Restore backup", "Backup wiederherstellen"),
     ("Retry", "Wiederholen"),
     ("Retry automatically if the connection is lost (up to 3 attempts)", "Bei Verbindungsabbruch automatisch wiederholen (bis zu 3 Versuche)"),
-    ("SN", "SN"),
     ("Screenshot", "Screenshot"),
     ("Search model, e.g. iPad Pro", "Modell suchen, z. B. iPad Pro"),
     ("Select a firmware first", "Zuerst eine Firmware auswählen"),
@@ -325,8 +318,6 @@ const DE: &[(&str, &str)] = &[
     ("System", "System"),
     ("TOOLS", "WERKZEUGE"),
     ("Temperature", "Temperatur"),
-    ("The Apple Mobile Device Service is not running. Install or repair the Apple Devices app (or iTunes), or start the service in services.msc.", "Der Apple Mobile Device Service läuft nicht. App „Apple Geräte“ (oder iTunes) installieren bzw. reparieren oder den Dienst in services.msc starten."),
-    ("The app and its data are removed from the device.", "Die App und ihre Daten werden vom Gerät entfernt."),
     ("The device did not report battery details.", "Das Gerät hat keine Akkudaten geliefert."),
     ("The device is in recovery mode instead. The button was probably held too long in the first step, or released too late. Try again and follow the timer closely.", "Das Gerät ist stattdessen im Recovery-Modus. Die Taste wurde im ersten Schritt vermutlich zu lange gehalten oder zu spät losgelassen. Noch einmal versuchen und genau dem Timer folgen."),
     ("The device restarted normally (Apple logo). Start again and keep holding the second button until the timer ends.", "Das Gerät ist normal neu gestartet (Apple-Logo). Neu beginnen und die zweite Taste halten, bis der Timer abgelaufen ist."),
@@ -342,7 +333,6 @@ const DE: &[(&str, &str)] = &[
     ("Update available", "Update verfügbar"),
     ("Update check failed", "Update-Prüfung fehlgeschlagen"),
     ("Updates", "Updates"),
-    ("Updates are installed by the Microsoft Store", "Updates installiert der Microsoft Store"),
     ("Updates managed by IT", "Updates durch die IT verwaltet"),
     ("Use \"Exit recovery\" in Obsidia, or force restart the device:", "In Obsidia „Recovery beenden“ nutzen oder das Gerät erzwungen neu starten:"),
     ("Use for flashing", "Zum Flashen verwenden"),
@@ -423,12 +413,10 @@ const DE: &[(&str, &str)] = &[
     ("Version {}", "Version {}"),
     ("Up to date", "Aktuell"),
     ("Update {} available", "Update {} verfügbar"),
-    ("{} download(s) running - open firmware folder", "{} Download(s) laufen – Firmware-Ordner öffnen"),
     ("{} (connected)", "{} (verbunden)"),
     ("Step {} of {}", "Schritt {} von {}"),
     ("Source code", "Quellcode"),
     ("View on GitHub", "Auf GitHub ansehen"),
-    ("Removed {} expired firmware file(s).", "{} abgelaufene Firmware-Datei(en) entfernt."),
     ("Flashing {}", "{} wird geflasht"),
     ("{} Mode", "{}-Modus"),
     ("{} of {} mAh", "{} von {} mAh"),
@@ -518,7 +506,6 @@ const DE: &[(&str, &str)] = &[
     ("Folders & log", "Ordner & Protokoll"),
     ("\u{e4a6} Remove expired ({})", "\u{e4a6} Abgelaufene entfernen ({})"),
     ("Download Apple drivers", "Apple-Treiber herunterladen"),
-    ("Downloading the iTunes installer ... {}", "iTunes-Installer wird geladen … {}"),
     ("Run {} in the folder that just opened, then restart Obsidia.", "{} im gerade geöffneten Ordner ausführen und danach Obsidia neu starten."),
     ("The Microsoft Store version cannot install drivers itself. Obsidia downloads the official installer from apple.com, checks Apple's signature and opens the folder with the driver package (AppleMobileDeviceSupport64.msi). Run it there - Windows asks for administrator rights - and restart Obsidia.", "Die Microsoft-Store-Version kann Treiber nicht selbst installieren. Obsidia lädt den offiziellen Installer von apple.com, prüft Apples Signatur und öffnet den Ordner mit dem Treiberpaket (AppleMobileDeviceSupport64.msi). Dort ausführen – Windows fragt nach Administratorrechten – und danach Obsidia neu starten."),
     ("Apple Mobile Device Service", "Apple Mobile Device Service"),
@@ -529,7 +516,6 @@ const DE: &[(&str, &str)] = &[
     ("The Apple Mobile Device Service is not running - Obsidia cannot see devices.", "Der Apple Mobile Device Service läuft nicht – Obsidia kann keine Geräte erkennen."),
     ("Get Apple drivers", "Apple-Treiber holen"),
     ("Start it in services.msc or restart the computer.", "In services.msc starten oder den Computer neu starten."),
-    ("\u{e4e0} \"Find My\" seems to be on ({}). After the restore the device can only be set up with the Apple ID and password of its owner. Turn it off in Settings first if the device is handed over.", "\u{e4e0} „Wo ist?“ scheint aktiv zu sein ({}). Nach der Wiederherstellung lässt sich das Gerät nur mit Apple-ID und Passwort des Besitzers einrichten. Bei einer Geräteübergabe vorher in den Einstellungen ausschalten."),
     ("Downloads", "Downloads"),
     ("No downloads running.", "Keine Downloads aktiv."),
     ("{} of {}", "{} von {}"),
@@ -537,11 +523,239 @@ const DE: &[(&str, &str)] = &[
     ("Finished", "Abgeschlossen"),
     ("\u{e256}  Open firmware folder", "\u{e256}  Firmware-Ordner öffnen"),
     ("{} download(s) running - show progress", "{} Download(s) aktiv – Fortschritt anzeigen"),
+    ("The device is no longer connected.", "Das Gerät ist nicht mehr verbunden."),
+    ("The device did not confirm that it is done. Check on the device whether it worked.", "Das Gerät hat den Abschluss nicht bestätigt. Bitte auf dem Gerät nachsehen, ob es geklappt hat."),
+    ("The tool ended with exit code {}.", "Das Hilfsprogramm wurde mit Exit-Code {} beendet."),
+    ("The tool crashed.", "Das Hilfsprogramm ist abgestürzt."),
+    ("The device sent an app list that can't be read.", "Das Gerät hat eine App-Liste geliefert, die nicht lesbar ist."),
+    ("There is not enough free space for the backup.", "Für das Backup ist nicht genug Speicherplatz frei."),
+    ("\"Find My\" has to be turned off on the device first (Settings, name at the top, Find My).", "„Wo ist?“ muss zuerst auf dem Gerät ausgeschaltet werden (Einstellungen, Name ganz oben, „Wo ist?“)."),
+    ("The backup password is wrong.", "Das Backup-Passwort ist falsch."),
+    ("Unlock the device and try again.", "Gerät entsperren und erneut versuchen."),
+    ("{} is not a backup.", "{} ist kein Backup."),
+    ("This backup is incomplete and can't be restored.", "Dieses Backup ist unvollständig und lässt sich nicht wiederherstellen."),
+    ("It was cancelled on the device.", "Der Vorgang wurde am Gerät abgebrochen."),
+    ("The device has to be started normally.", "Das Gerät muss normal gestartet sein."),
+    ("The backup is incomplete and can't be restored. Back up again to complete it.", "Das Backup ist unvollständig und lässt sich nicht wiederherstellen. Ein weiteres Backup vervollständigt es."),
+    ("The backup was made with version {}, but the device runs {}. Update the device first.", "Das Backup stammt von Version {}, auf dem Gerät läuft {}. Zuerst das Gerät aktualisieren."),
+    ("Incomplete", "Unvollständig"),
+    ("Date", "Datum"),
+    ("Backup of {} ({}, iOS {}) from {}", "Backup von {} ({}, iOS {}) vom {}"),
+    ("Target: {} ({}, {})", "Ziel: {} ({}, {})"),
+    ("This device is no longer connected.", "Dieses Gerät ist nicht mehr verbunden."),
+    ("Backing up {} ...", "{} wird gesichert …"),
+    ("Restoring the backup to {} ...", "Das Backup wird auf {} wiederhergestellt …"),
+    ("The backup of {} from {} ({}) is removed from this computer.", "Das Backup von {} vom {} ({}) wird von diesem Computer gelöscht."),
+    ("The backup of {} was deleted.", "Das Backup von {} wurde gelöscht."),
+    ("The passwords are different.", "Die Passwörter stimmen nicht überein."),
+    ("Confirm the change on the device if it asks for the passcode ...", "Änderung auf dem Gerät bestätigen, falls es nach dem Code fragt …"),
+    ("The device did not tell whether its backups are encrypted.", "Das Gerät hat nicht mitgeteilt, ob seine Backups verschlüsselt sind."),
+    ("Backup folder", "Backup-Ordner"),
+    ("Choose backup folder", "Backup-Ordner wählen"),
+    ("\u{e4e0} This folder is synced with OneDrive, so all data in the backups ends up in the cloud. Choose a local folder if you don't want that.", "\u{e4e0} Dieser Ordner wird mit OneDrive synchronisiert, damit landen alle Daten aus den Backups in der Cloud. Wer das nicht möchte, wählt einen lokalen Ordner."),
+    ("The window of Obsidia has crashed, but the device is still being worked on. Leave it connected and leave this message open until the device has restarted.\n\nPlease report the error with this file: {}", "Das Fenster von Obsidia ist abgestürzt, am Gerät wird aber noch gearbeitet. Das Gerät angeschlossen und diese Meldung geöffnet lassen, bis das Gerät neu gestartet ist.\n\nBitte den Fehler mit dieser Datei melden: {}"),
+    ("Obsidia has crashed. Please report the error with this file: {}", "Obsidia ist abgestürzt. Bitte den Fehler mit dieser Datei melden: {}"),
+    ("Obsidia can't open its window. Install the current driver of the graphics card and try again.\n\n{}", "Obsidia kann sein Fenster nicht öffnen. Den aktuellen Treiber der Grafikkarte installieren und erneut versuchen.\n\n{}"),
+    ("Obsidia has made an internal error. Please report it with the log file in {}.", "In Obsidia ist ein interner Fehler aufgetreten. Bitte mit der Protokolldatei in {} melden."),
+    ("A device in DFU mode does not react to commands. Restart it with its buttons, see Recovery & DFU.", "Im DFU-Modus reagiert das Gerät nicht auf Befehle. Mit den Tasten neu starten, siehe „Recovery & DFU“."),
+    ("The virus scanner has blocked \"{}\". Add an exception for the Obsidia folder. ({})", "Der Virenscanner hat „{}“ blockiert. Eine Ausnahme für den Obsidia-Ordner anlegen. ({})"),
+    ("\"{}\" is missing. Reinstall Obsidia or install the libimobiledevice tools:\n{}", "„{}“ fehlt. Obsidia neu installieren oder die libimobiledevice-Tools einrichten:\n{}"),
+    ("\"{}\" could not be started: {}", "„{}“ konnte nicht gestartet werden: {}"),
+    ("The device does not answer.", "Das Gerät antwortet nicht."),
+    ("Unlock the device and confirm \"Trust this computer\".", "Gerät entsperren und „Diesem Computer vertrauen“ bestätigen."),
+    ("Unlock the device and confirm \"Trust this computer\" to see all details.", "Gerät entsperren und „Diesem Computer vertrauen“ bestätigen, um alle Details zu sehen."),
+    ("\"Trust this computer\" was declined on the device. Disconnect it, connect it again and confirm.", "„Diesem Computer vertrauen“ wurde am Gerät abgelehnt. Gerät abstecken, wieder anschließen und bestätigen."),
+    ("\"{}\" can't run on this computer: {}. Reinstall Obsidia or the libimobiledevice tools.", "„{}“ läuft auf diesem Computer nicht: {}. Obsidia oder die libimobiledevice-Tools neu installieren."),
+    ("a program library (DLL) is missing or damaged, code {}", "eine Programmbibliothek (DLL) fehlt oder ist beschädigt, Code {}"),
+    ("Another copy of Obsidia is working with a device. Wait until it has finished.", "Ein zweites Obsidia arbeitet gerade mit einem Gerät. Bitte warten, bis es fertig ist."),
+    ("The system service for Apple devices does not answer. Disconnect the device and connect it again, or restart the computer.", "Der Systemdienst für Apple-Geräte antwortet nicht. Gerät abstecken und wieder anschließen oder den Computer neu starten."),
+    ("A device in recovery or DFU mode is connected, but another program is using it. Close iTunes and the Apple Devices app, then disconnect the device and connect it again.", "Ein Gerät im Recovery- oder DFU-Modus ist angeschlossen, wird aber von einem anderen Programm benutzt. iTunes und die App „Apple Geräte“ schließen, dann das Gerät abstecken und wieder anschließen."),
+    ("A device in recovery or DFU mode is connected, but Windows has no working driver for it. Install the Apple drivers (Toolbox), then disconnect the device and connect it again.", "Ein Gerät im Recovery- oder DFU-Modus ist angeschlossen, aber Windows hat keinen funktionierenden Treiber dafür. Die Apple-Treiber installieren (Werkzeuge), dann das Gerät abstecken und wieder anschließen."),
+    ("A device in recovery or DFU mode is connected, but it does not answer. Disconnect it and connect it again, or restart it with its buttons.", "Ein Gerät im Recovery- oder DFU-Modus ist angeschlossen, antwortet aber nicht. Gerät abstecken und wieder anschließen oder mit den Tasten neu starten."),
+    ("A device in recovery or DFU mode is connected, but Obsidia may not access it. Add your user to the group \"plugdev\", sign in again and reconnect the device.", "Ein Gerät im Recovery- oder DFU-Modus ist angeschlossen, aber Obsidia darf nicht darauf zugreifen. Den Benutzer in die Gruppe „plugdev“ aufnehmen, neu anmelden und das Gerät wieder anschließen."),
+    ("An iPhone or iPad is connected, but the Apple driver does not report it. Install the Apple drivers (Toolbox) or restart the computer.", "Ein iPhone oder iPad ist angeschlossen, der Apple-Treiber meldet es aber nicht. Die Apple-Treiber installieren (Werkzeuge) oder den Computer neu starten."),
+    ("An iPhone or iPad is connected, but the service usbmuxd does not report it. Restart it with: sudo systemctl restart usbmuxd", "Ein iPhone oder iPad ist angeschlossen, der Dienst usbmuxd meldet es aber nicht. Dienst neu starten mit: sudo systemctl restart usbmuxd"),
+    ("The device did not answer. Unlock it and confirm \"Trust this computer\".", "Das Gerät hat nicht geantwortet. Gerät entsperren und „Diesem Computer vertrauen“ bestätigen."),
+    ("Device is locked", "Gerät ist gesperrt"),
+    ("Choose a device", "Gerät wählen"),
+    ("Choose a device:", "Gerät wählen:"),
+    ("{} is no longer connected.", "{} ist nicht mehr verbunden."),
+    ("{} is no longer connected. It appears here again as soon as it is back.", "{} ist nicht mehr verbunden und erscheint hier wieder, sobald es angeschlossen ist."),
+    ("Restart device", "Gerät neu starten"),
+    ("Shut down device", "Gerät ausschalten"),
+    ("The server keeps sending a different file.", "Der Server liefert jedes Mal eine andere Datei."),
+    ("{} has stopped sending data", "{} sendet keine Daten mehr"),
+    ("{} closed the connection too early", "{} hat die Verbindung zu früh beendet"),
+    ("{} was answered with a web page. This network may want you to sign in first, open any web page in the browser.", "Statt der Antwort von {} kam eine Webseite. Vielleicht verlangt dieses Netzwerk zuerst eine Anmeldung, dazu eine beliebige Seite im Browser öffnen."),
+    ("{} sent an unexpected answer", "{} hat unerwartet geantwortet"),
+    ("cancelled", "abgebrochen"),
+    ("{} answered: {}", "{} antwortet: {}"),
+    ("The connection to {} was lost ({})", "Die Verbindung zu {} ist abgebrochen ({})"),
+    ("The connection to {} is not trusted ({}). A security program or company proxy may be intercepting it.", "Die Verbindung zu {} ist nicht vertrauenswürdig ({}). Möglicherweise greift ein Sicherheitsprogramm oder ein Firmen-Proxy ein."),
+    ("{} does not answer", "{} antwortet nicht"),
+    ("No connection to {} - check the internet connection, proxy and firewall ({})", "Keine Verbindung zu {} – Internetverbindung, Proxy und Firewall prüfen ({})"),
+    ("The drive of {} can't hold files this large (FAT32: at most 4 GB). Choose a folder on another drive.", "Das Laufwerk von {} kann so große Dateien nicht speichern (FAT32: höchstens 4 GB). Einen Ordner auf einem anderen Laufwerk wählen."),
+    ("The drive of {} is full.", "Das Laufwerk von {} ist voll."),
+    ("Files in {} can't be written: {}", "In {} kann nicht geschrieben werden: {}"),
+    ("Writing to {} failed: {}", "Schreiben nach {} fehlgeschlagen: {}"),
+    ("The Apple Devices app could not be removed", "Die App „Apple Geräte“ konnte nicht entfernt werden"),
+    ("The downloaded installer is not signed by Apple ({}, {}). It was deleted, please try again.", "Der heruntergeladene Installer ist nicht von Apple signiert ({}, {}). Er wurde gelöscht, bitte erneut versuchen."),
+    ("{} was not found in Apple's installer (exit code {})", "{} wurde in Apples Installer nicht gefunden (Exit-Code {})"),
+    ("The installation was cancelled.", "Die Installation wurde abgebrochen."),
+    ("Another installation is running, try again when it has finished.", "Eine andere Installation läuft gerade. Erneut versuchen, sobald sie fertig ist."),
+    ("Administrator rights were not granted.", "Die Administratorrechte wurden nicht erteilt."),
+    ("The driver installation failed (exit code {}), see {}", "Die Treiberinstallation ist fehlgeschlagen (Exit-Code {}), siehe {}"),
+    ("The Apple Devices app was already removed. Without it and without the drivers no device is recognised, so try again or install the app from the Microsoft Store.", "Die App „Apple Geräte“ wurde bereits entfernt. Ohne sie und ohne die Treiber wird kein Gerät erkannt, deshalb erneut versuchen oder die App aus dem Microsoft Store installieren."),
+    ("This firmware would not be downloaded from Apple but from {}. The download was stopped.", "Diese Firmware käme nicht von Apple, sondern von {}. Der Download wurde gestoppt."),
+    ("Unknown device model \"{}\".", "Unbekanntes Gerätemodell „{}“."),
+    ("Not enough free disk space in {}: {} needed, {} available.", "Nicht genug Speicherplatz in {}: {} benötigt, {} frei."),
+    ("The firmware folder {} is not available: {}", "Der Firmware-Ordner {} ist nicht erreichbar: {}"),
+    ("{} can't be read", "{} kann nicht gelesen werden"),
+    ("The downloaded file is damaged (wrong checksum). Please try again.", "Die heruntergeladene Datei ist beschädigt (falsche Prüfsumme). Bitte erneut versuchen."),
+    ("The download address of this firmware is not valid.", "Die Download-Adresse dieser Firmware ist ungültig."),
+    ("The file cannot be opened", "Die Datei lässt sich nicht öffnen"),
+    ("This is not an iOS or iPadOS firmware file.", "Das ist keine Firmware-Datei für iOS oder iPadOS."),
+    ("The firmware file is incomplete or damaged. Delete it and download it again.", "Die Firmware-Datei ist unvollständig oder beschädigt. Löschen und erneut herunterladen."),
+    ("The file is incomplete or damaged. Delete it and download it again.", "Die Datei ist unvollständig oder beschädigt. Löschen und erneut herunterladen."),
+    ("\u{e18a} Damaged", "\u{e18a} Beschädigt"),
+    ("Download failed: {}", "Download fehlgeschlagen: {}"),
+    ("Downloaded firmware is stored in {}.", "Heruntergeladene Firmware liegt in {}."),
+    ("Delete firmware", "Firmware löschen"),
+    ("Delete firmware?", "Firmware löschen?"),
+    ("{} ({}) is removed from this computer. It can be downloaded again as long as Apple offers it.", "{} ({}) wird von diesem Computer gelöscht. Solange Apple die Datei anbietet, kann sie erneut heruntergeladen werden."),
+    ("{} firmware file(s) deleted.", "{} Firmware-Datei(en) gelöscht."),
+    ("Could not load firmware list: {}", "Firmware-Liste konnte nicht geladen werden: {}"),
+    ("Could not load models: {}", "Modelle konnten nicht geladen werden: {}"),
+    ("Stopped. It continues where it left off.", "Angehalten. Beim nächsten Mal geht es an dieser Stelle weiter."),
+    ("Try again", "Erneut versuchen"),
+    ("Obsidia {} is available (you have {}).", "Obsidia {} ist verfügbar (installiert ist {})."),
+    ("Obsidia {} is ready to be installed.", "Obsidia {} kann jetzt installiert werden."),
+    ("Installing Obsidia {} ...", "Obsidia {} wird installiert …"),
+    ("Obsidia {} is installed. Close Obsidia and start it again to use it.", "Obsidia {} ist installiert. Obsidia schließen und neu starten, um die neue Version zu verwenden."),
+    ("Installing update ...", "Update wird installiert …"),
+    ("Update installed, restart Obsidia", "Update installiert, Obsidia neu starten"),
+    ("Update failed", "Update fehlgeschlagen"),
+    ("Update failed: {}", "Update fehlgeschlagen: {}"),
+    ("Update check failed: {}", "Update-Prüfung fehlgeschlagen: {}"),
+    ("The check on start-up is turned off (OBSIDIA_NO_UPDATE_CHECK).", "Die Prüfung beim Start ist ausgeschaltet (OBSIDIA_NO_UPDATE_CHECK)."),
+    ("Updates are installed by the Microsoft Store.", "Updates installiert der Microsoft Store."),
+    ("Updates are turned off by your administrator.", "Updates wurden vom Administrator ausgeschaltet."),
+    ("This release has no checksums, so it can't be verified.", "Dieses Release enthält keine Prüfsummen und lässt sich deshalb nicht überprüfen."),
+    ("The downloaded update is damaged (wrong checksum). Please try again.", "Das heruntergeladene Update ist beschädigt (falsche Prüfsumme). Bitte erneut versuchen."),
+    ("Install the update by hand: sudo apt install {}", "Update von Hand installieren: sudo apt install {}"),
+    ("The folder can't be opened: {}", "Der Ordner lässt sich nicht öffnen: {}"),
+    ("Change folder", "Ordner ändern"),
+    ("Log files", "Protokolldateien"),
+    ("Free and open-source software", "Freie Open-Source-Software"),
+    ("quick", "kurz"),
+    ("\u{e4e0} Required tools missing: {}", "\u{e4e0} Benötigte Tools fehlen: {}"),
+    ("Your user folder could not be found.", "Der Benutzerordner wurde nicht gefunden."),
+    ("The settings could not be saved: {}", "Die Einstellungen konnten nicht gespeichert werden: {}"),
+    ("The settings can't be read: {}", "Die Einstellungen können nicht gelesen werden: {}"),
+    ("The settings file was damaged ({}). Obsidia uses the default settings, the old file is {}.", "Die Einstellungsdatei war beschädigt ({}). Obsidia verwendet die Standardeinstellungen, die alte Datei ist {}."),
+    ("Install {}", "{} installieren"),
+    ("Installing {} ...", "{} wird installiert …"),
+    ("Uninstall {}", "{} deinstallieren"),
+    ("The app and its data are removed from {}.", "Die App und ihre Daten werden von {} entfernt."),
+    ("There are no photos on the device.", "Auf dem Gerät sind keine Fotos."),
+    ("There are no crash reports on the device.", "Auf dem Gerät sind keine Absturzberichte."),
+    ("{} crash reports copied to {}, {} could not be read", "{} Absturzberichte nach {} kopiert, {} waren nicht lesbar"),
+    ("Copying photos ... {} files, {}", "Fotos werden kopiert … {} Dateien, {}"),
+    ("Not everything was copied: {} files are in {}, {} errors. The first one: {}", "Nicht alles wurde kopiert: {} Dateien liegen in {}, {} Fehler. Der erste: {}"),
+    ("The device does not offer screenshots. This needs Developer Mode and the developer disk image, which current tools only support up to iOS 16.", "Das Gerät bietet keine Screenshots an. Dafür sind der Entwicklermodus und das Developer Disk Image nötig, das die aktuellen Tools nur bis iOS 16 unterstützen."),
+    ("Could not save the report: {}", "Der Bericht konnte nicht gespeichert werden: {}"),
+    ("Could not start the console: {}", "Die Konsole konnte nicht gestartet werden: {}"),
+    ("The console has stopped: {}", "Die Konsole wurde beendet: {}"),
+    ("The device closed the connection.", "Das Gerät hat die Verbindung beendet."),
+    ("This is the log of {}.", "Dies ist das Protokoll von {}."),
+    ("Log saved to {}", "Protokoll gespeichert in {}"),
+    ("Could not save the log: {}", "Das Protokoll konnte nicht gespeichert werden: {}"),
+    ("{} failed", "„{}“ fehlgeschlagen"),
+    ("{} is still running", "„{}“ läuft noch"),
+    ("Stopping ...", "Wird abgebrochen …"),
+    ("If the new system is already being installed, the device can't be used until it has been flashed again.", "Wird das neue System bereits installiert, ist das Gerät erst wieder benutzbar, wenn es erneut geflasht wurde."),
+    ("The device would be left with incomplete data. The backup has to be restored again then.", "Auf dem Gerät wären die Daten dann unvollständig. Das Backup müsste noch einmal wiederhergestellt werden."),
+    ("It can be started again at any time.", "Der Vorgang kann jederzeit neu gestartet werden."),
+    ("It can't be interrupted, but it goes on if you close Obsidia.", "Der Vorgang lässt sich nicht abbrechen, läuft aber weiter, wenn Obsidia geschlossen wird."),
+    ("Keep running", "Weiterlaufen lassen"),
+    ("Stop", "Stoppen"),
+    ("Stop and close", "Stoppen und schließen"),
+    ("Close anyway", "Trotzdem schließen"),
+    ("Unlock the device to continue.", "Zum Fortfahren das Gerät entsperren."),
+    ("Enter the passcode on the device to continue.", "Zum Fortfahren den Code auf dem Gerät eingeben."),
+    ("The device has not answered for 5 minutes. Some steps take this long, so leave it connected. If nothing changes in the next 15 minutes, stop and start again.", "Das Gerät hat seit 5 Minuten nicht geantwortet. Manche Schritte dauern so lange, deshalb angeschlossen lassen. Ändert sich in den nächsten 15 Minuten nichts, abbrechen und neu beginnen."),
+    ("Restore to {}", "Wiederherstellung auf {}"),
+    ("Update to {}", "Update auf {}"),
+    ("Unlock the device and confirm \"Trust this computer\". If that is not possible, start it in recovery mode.", "Gerät entsperren und „Diesem Computer vertrauen“ bestätigen. Ist das nicht möglich, das Gerät im Recovery-Modus starten."),
+    ("Only firmware files (.ipsw) can be dropped here.", "Hier können nur Firmware-Dateien (.ipsw) abgelegt werden."),
+    ("The device does not say which model it is", "Das Gerät meldet sein Modell nicht"),
+    ("Unlock it and confirm \"Trust this computer\", or disconnect it and connect it again.", "Gerät entsperren und „Diesem Computer vertrauen“ bestätigen oder abstecken und wieder anschließen."),
+    ("Can't be used", "Nicht verwendbar"),
+    ("Flashing stopped", "Flashen abgebrochen"),
+    ("The Apple ID and password of the owner are known", "Apple-ID und Passwort des Besitzers sind bekannt"),
+    ("\u{e4e0} In recovery mode the installed version is not known ({}). If it is newer than {}, all data will be lost.", "\u{e4e0} Im Recovery-Modus ist die installierte Version nicht bekannt ({}). Ist sie neuer als {}, gehen alle Daten verloren."),
+    ("Checking \"Find My\" ...", "„Wo ist?“ wird geprüft …"),
+    ("Reading the firmware file ...", "Firmware-Datei wird gelesen …"),
+    ("Apple Mobile Device Support is not installed. Install the Apple drivers first (Toolbox).", "Apple Mobile Device Support ist nicht installiert. Zuerst die Apple-Treiber installieren (Werkzeuge)."),
+    ("The Apple Mobile Device Service is not running. Start it in services.msc or restart the computer.", "Der Apple Mobile Device Service läuft nicht. In services.msc starten oder den Computer neu starten."),
+    ("{} can't be told apart from other devices, because it does not report its number. Disconnect it and connect it again.", "{} lässt sich nicht von anderen Geräten unterscheiden, weil es seine Nummer nicht meldet. Abstecken und wieder anschließen."),
+    ("This firmware is not made for {} ({}).", "Diese Firmware ist nicht für {} ({}) bestimmt."),
+    ("{} runs version {}. Going back to {} is only possible with \"Erase\", otherwise the data would be damaged.", "Auf {} läuft Version {}. Zurück auf {} geht es nur mit „Löschen“, sonst würden die Daten beschädigt."),
+    ("Checking whether Apple still signs this version ...", "Prüfe, ob Apple diese Version noch freigibt …"),
+    ("Apple no longer signs version {} for this device, so it can't be installed any more. Choose the newest version.", "Apple gibt Version {} für dieses Gerät nicht mehr frei, sie lässt sich deshalb nicht mehr installieren. Bitte die neueste Version wählen."),
+    ("The firmware file is damaged (wrong checksum). Delete it and download it again.", "Die Firmware-Datei ist beschädigt (falsche Prüfsumme). Löschen und erneut herunterladen."),
+    ("Preparing device ...", "Gerät wird vorbereitet …"),
+    ("Preparing device (attempt {} of {}) ...", "Gerät wird vorbereitet (Versuch {} von {}) …"),
+    ("Connect {} again - Obsidia continues automatically", "{} wieder anschließen – Obsidia macht automatisch weiter"),
+    ("Close {} (in the Task Manager, if necessary) - Obsidia continues automatically", "{} schließen (notfalls im Task-Manager) – Obsidia macht automatisch weiter"),
+    ("Connection lost - trying again ...", "Verbindung verloren – neuer Versuch …"),
+    ("Waiting for the device to reconnect ...", "Warte, bis das Gerät wieder verbunden ist …"),
+    ("The device did not reconnect within 10 minutes. Put it into recovery or DFU mode and try again.", "Das Gerät hat sich 10 Minuten lang nicht zurückgemeldet. In den Recovery- oder DFU-Modus versetzen und erneut versuchen."),
+    ("{} Obsidia tried it {} times.", "{} Obsidia hat es {}-mal versucht."),
+    ("Nothing was deleted on the device. If it shows the recovery screen, choose \"Exit recovery\".", "Auf dem Gerät wurde nichts gelöscht. Zeigt es den Recovery-Bildschirm, „Recovery beenden“ wählen."),
+    ("The device has to be flashed again before it can be used.", "Das Gerät muss erneut geflasht werden, bevor es wieder benutzbar ist."),
+    ("The device has to be flashed again before it can be used. Choose \"Keep data\" again, the data is usually still there.", "Das Gerät muss erneut geflasht werden, bevor es wieder benutzbar ist. Wieder „Daten behalten“ wählen, die Daten sind meist noch da."),
+    ("{} of {} devices failed - {}", "{} von {} Geräten fehlgeschlagen – {}"),
+    ("Unpacking the firmware ...", "Firmware wird entpackt …"),
+    ("Starting the device in recovery mode ...", "Gerät wird im Recovery-Modus gestartet …"),
+    ("Waiting until the device has started the restore system ...", "Warte, bis das Gerät das Wiederherstellungssystem gestartet hat …"),
+    ("Preparing the storage of the device ...", "Speicher des Geräts wird vorbereitet …"),
+    ("Transferring the system ...", "System wird übertragen …"),
+    ("Checking the transferred system ...", "Übertragenes System wird geprüft …"),
+    ("Installing the firmware ...", "Firmware wird installiert …"),
+    ("Updating the modem ...", "Modem wird aktualisiert …"),
+    ("Transferring apps and data to the new system ...", "Apps und Daten werden in das neue System übernommen …"),
+    ("Finishing ...", "Wird abgeschlossen …"),
+    ("This firmware is not made for this device.", "Diese Firmware ist nicht für dieses Gerät bestimmt."),
+    ("The device is locked. Unlock it and start again.", "Das Gerät ist gesperrt. Bitte entsperren und neu beginnen."),
+    ("The passcode was not entered on the device in time. Start again and enter it when the device asks for it.", "Der Code wurde nicht rechtzeitig auf dem Gerät eingegeben. Neu beginnen und ihn eingeben, sobald das Gerät danach fragt."),
+    ("The device rejects one of its own parts (iTunes calls this error 53). This usually means that the display, Touch ID or Face ID was repaired with a part that does not fit.", "Das Gerät lehnt eines seiner Bauteile ab (in iTunes: Fehler 53). Meist wurden Display, Touch ID oder Face ID mit einem Teil repariert, das nicht passt."),
+    ("The firmware of the modem could not be installed. If this happens every time, the modem of the device is defective.", "Die Firmware des Modems konnte nicht installiert werden. Passiert das jedes Mal, ist das Modem des Geräts defekt."),
+    ("The device could not write to its storage. If this happens every time, the storage of the device is defective.", "Das Gerät konnte nicht auf seinen Speicher schreiben. Passiert das jedes Mal, ist der Speicher defekt."),
+    ("The device does not accept data over USB. Close the Apple Devices app and iTunes, use a USB port directly on the computer and another cable, and restart the device into recovery or DFU mode.", "Das Gerät nimmt über USB keine Daten an. Die App „Apple Geräte“ und iTunes schließen, einen USB-Anschluss direkt am Computer und ein anderes Kabel verwenden und das Gerät neu in den Recovery- oder DFU-Modus starten."),
+    ("Newer iPhones often need the classic iTunes drivers: Toolbox, Apple Drivers.", "Neuere iPhones brauchen oft die klassischen iTunes-Treiber: Werkzeuge, Apple-Treiber."),
+    ("The device did not start the restore system.", "Das Gerät hat das Wiederherstellungssystem nicht gestartet."),
+    ("The device was not found.", "Das Gerät wurde nicht gefunden."),
+    ("The connection to the device was lost. Use a USB port directly on the computer and another cable.", "Die Verbindung zum Gerät ist abgebrochen. Einen USB-Anschluss direkt am Computer und ein anderes Kabel verwenden."),
+    ("The drive of this computer is full.", "Das Laufwerk dieses Computers ist voll."),
+    ("The restore failed: {}", "Die Wiederherstellung ist fehlgeschlagen: {}"),
+    ("The restore ended before the device confirmed that it is finished.", "Die Wiederherstellung endete, bevor das Gerät den Abschluss bestätigt hat."),
+    ("The restore failed with exit code {}.", "Die Wiederherstellung ist mit Exit-Code {} fehlgeschlagen."),
+    ("The restore tool crashed.", "Das Wiederherstellungsprogramm ist abgestürzt."),
+    ("Apple does not sign this firmware for this device. Choose the newest version. If that is refused as well, Obsidia or its restore tool is out of date. (status {}: {})", "Apple gibt diese Firmware für dieses Gerät nicht frei. Bitte die neueste Version wählen. Wird auch die abgelehnt, ist Obsidia oder das mitgelieferte Wiederherstellungsprogramm veraltet. (Status {}: {})"),
+    ("Apple's signing server refused the request: {} (status {}).", "Apples Signaturserver hat die Anfrage abgelehnt: {} (Status {})."),
+    ("Apple's signing server could not be reached. Check the internet connection, and whether a firewall, a VPN or a changed hosts file blocks gs.apple.com.", "Apples Signaturserver ist nicht erreichbar. Internetverbindung prüfen und ob eine Firewall, ein VPN oder eine geänderte hosts-Datei gs.apple.com blockiert."),
 ];
+
+#[cfg(test)]
+pub fn is_translated(text: &str) -> bool {
+    DE.iter().any(|(english, _)| *english == text)
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
 
     #[test]
     fn translates_when_german() {
@@ -550,5 +764,75 @@ mod tests {
         assert_eq!(tr("not in the table"), "not in the table");
         set_language("en");
         assert_eq!(tr("Cancel"), "Cancel");
+    }
+
+    #[test]
+    fn the_table_is_consistent() {
+        let mut seen = std::collections::HashSet::new();
+        for (english, german) in DE {
+            assert!(seen.insert(english), "twice: {english}");
+            let gaps = |text: &str| text.matches("{}").count();
+            assert_eq!(gaps(english), gaps(german), "{english}");
+            // icons at the start stay the same
+            let icon = |text: &str| text.chars().next().filter(|c| *c as u32 >= 0xe000);
+            assert_eq!(icon(english), icon(german), "{english}");
+        }
+    }
+
+    /// The string literal `code` starts with.
+    fn literal(code: &str) -> Option<String> {
+        let mut chars = code.trim_start().strip_prefix('"')?.chars();
+        let mut text = String::new();
+        loop {
+            match chars.next()? {
+                '"' => return Some(text),
+                '\\' => match chars.next()? {
+                    'n' => text.push('\n'),
+                    'u' => {
+                        let code = chars.as_str().strip_prefix('{')?.split_once('}')?;
+                        text.push(char::from_u32(u32::from_str_radix(code.0, 16).ok()?)?);
+                        chars = code.1.chars();
+                    }
+                    '\n' => chars = chars.as_str().trim_start().chars(),
+                    c => text.push(c),
+                },
+                c => text.push(c),
+            }
+        }
+    }
+
+    fn check_folder(dir: &Path, missing: &mut Vec<String>) {
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                check_folder(&path, missing);
+                continue;
+            }
+            if path.ends_with("i18n.rs") {
+                continue;
+            }
+            let code = std::fs::read_to_string(&path).unwrap();
+            for call in ["tr(", "trf("] {
+                for (at, _) in code.match_indices(call) {
+                    let part_of_a_name = |c: char| c.is_alphanumeric() || c == '_';
+                    if code[..at].ends_with(part_of_a_name) {
+                        continue;
+                    }
+                    let text = literal(&code[at + call.len()..]);
+                    missing.extend(text.filter(|t| !is_translated(t)));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn every_text_is_translated() {
+        let mut missing = Vec::new();
+        assert!(is_translated(crate::device::no_device_hint()));
+        check_folder(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+            &mut missing,
+        );
+        assert!(missing.is_empty(), "{missing:#?}");
     }
 }

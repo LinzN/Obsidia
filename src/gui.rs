@@ -3268,7 +3268,10 @@ impl App {
                     ui.label(RichText::new(&dev.name).weak().size(15.0));
                 }
                 if dev.is_locked() {
-                    ui.label(RichText::new(tr(LOCKED)).color(ORANGE));
+                    let text = tr(
+                        "Unlock the device and confirm \"Trust this computer\" to see all details.",
+                    );
+                    ui.label(RichText::new(text).color(ORANGE));
                 }
                 ui.add_space(12.0);
                 theme::surface(ui, Surface::Card, |ui| {
@@ -3828,8 +3831,6 @@ impl App {
         self.leaving_dialog(&ctx);
     }
 }
-
-const LOCKED: &str = "Unlock the device and confirm \"Trust this computer\" to see all details.";
 
 /// Selector-bar style tab: plain text, accent pill under the active tab.
 fn tab_button(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {

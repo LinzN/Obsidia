@@ -105,8 +105,12 @@ pub fn missing_tools() -> Vec<&'static str> {
 /// Build a `Command` for an external tool. On Windows the tool's directory is
 /// prepended to PATH (so its DLLs are found) and no console window is opened.
 pub fn tool_cmd(name: &str) -> Result<Command> {
-    let path = find_tool(name)
-        .ok_or_else(|| anyhow!("'{name}' not found - install it:\n{INSTALL_HINT}"))?;
+    let path = find_tool(name).ok_or_else(|| {
+        anyhow!(trf(
+            "\"{}\" is missing. Reinstall Obsidia or install the libimobiledevice tools:\n{}",
+            &[&name, &INSTALL_HINT]
+        ))
+    })?;
     #[allow(unused_mut)]
     let mut cmd = Command::new(&path);
     #[cfg(windows)]

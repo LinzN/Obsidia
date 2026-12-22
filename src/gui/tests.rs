@@ -171,7 +171,7 @@ fn the_flash_dialog_belongs_to_one_device() {
 
     // it is unplugged, the other one must not take its place
     for _ in 0..3 {
-        w.found(&[one.clone()], &[]);
+        w.found(std::slice::from_ref(&one), &[]);
     }
     assert!(w.sees(&format!("{} is no longer connected", two.label())));
     assert!(!w.enabled("Update"));
@@ -240,7 +240,7 @@ fn firmware_that_can_t_be_installed_can_t_be_flashed() {
 fn a_locked_owner_has_to_be_known() {
     let mut w = Window::new();
     let one = phone(1, "18.2");
-    w.found(&[one.clone()], &[]);
+    w.found(std::slice::from_ref(&one), &[]);
     w.click("Erase (clean restore)");
     w.click(FLASH);
     w.wait(|app| app.find_my.values().all(|a| *a != Answer::Asking));
@@ -345,7 +345,7 @@ fn an_update_waits_for_the_running_operation() {
 fn incomplete_backups_can_t_be_restored() {
     let mut w = Window::new();
     let one = phone(1, "18.2");
-    w.found(&[one.clone()], &[]);
+    w.found(std::slice::from_ref(&one), &[]);
     w.app().tab = Tab::Device;
     w.app().device_page = DevicePage::Backups;
     let restore = "\u{e08a}  Restore";

@@ -406,7 +406,8 @@ fn migrate_old_cache(target: &Path) {
 
 /// Cache folder for temporary files such as update installers.
 pub fn cache_dir() -> Result<PathBuf> {
-    let base = dirs::cache_dir().ok_or_else(|| anyhow!("no cache directory available"))?;
+    let base =
+        dirs::cache_dir().ok_or_else(|| anyhow!(tr("Your user folder could not be found.")))?;
     let dir = base.join("obsidia");
     fs::create_dir_all(&dir).map_err(|e| write_error(e, &dir.join("cache")))?;
     Ok(dir)

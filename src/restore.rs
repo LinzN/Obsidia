@@ -807,6 +807,14 @@ mod tests {
         diagnose(&lines(text), Some(255))
     }
 
+    #[test]
+    fn steps_and_reasons_are_translated() {
+        let reasons = KNOWN.iter().map(|(_, text, _)| text);
+        for text in STEPS.iter().map(|(_, text)| text).chain(reasons) {
+            assert!(crate::i18n::is_translated(text), "{text}");
+        }
+    }
+
     /// Output on the screen and the log file of the version that ships with
     /// Obsidia: only the log file says what is an error.
     #[test]
@@ -953,11 +961,12 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let now = SystemTime::now();
         fs::write(dir.join("restore_0013_1.log"), "old").unwrap();
-        let old = File::options()
+        File::options()
             .write(true)
             .open(dir.join("restore_0013_1.log"))
+            .unwrap()
+            .set_modified(now - Duration::from_secs(600))
             .unwrap();
-        old.set_modified(now - Duration::from_secs(600)).unwrap();
         assert!(tool_log(&dir, now).is_empty());
         fs::write(dir.join("restore_0013_2.log"), "a\nb\n").unwrap();
         fs::write(dir.join("restore-2026.log"), "own log").unwrap();
