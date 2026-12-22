@@ -361,7 +361,7 @@ impl App {
             let avail = ui.available_height();
             ui.add_space((avail * 0.10).max(10.0));
 
-            // Hero image: the Obsidia crystal, with a status badge.
+            // Hero image: the Obsidia logo, with a status badge.
             let size = 170.0;
             let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
             if let Some(logo) = &self.logo {

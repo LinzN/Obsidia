@@ -52,6 +52,8 @@ const NOTICE_TIME: Duration = Duration::from_secs(60);
 const MIRRANET_URL: &str = "https://mirranet.de";
 const GITHUB_URL: &str = "https://github.com/LinzN/obsidia";
 const ICON_PNG: &[u8] = include_bytes!("../assets/icon-256.png");
+/// Small copy for the header; scaling the large one down that far looks jagged.
+const SMALL_ICON_PNG: &[u8] = include_bytes!("../assets/icon-64.png");
 
 pub fn run() -> anyhow::Result<()> {
     crash::install();
@@ -77,13 +79,13 @@ pub fn run() -> anyhow::Result<()> {
     .map_err(|e| anyhow::anyhow!("failed to start GUI: {e}"))
 }
 
-fn load_logo(ctx: &egui::Context) -> Option<egui::TextureHandle> {
-    let icon = eframe::icon_data::from_png_bytes(ICON_PNG).ok()?;
+fn load_logo(ctx: &egui::Context, name: &str, png: &[u8]) -> Option<egui::TextureHandle> {
+    let icon = eframe::icon_data::from_png_bytes(png).ok()?;
     let image = egui::ColorImage::from_rgba_unmultiplied(
         [icon.width as usize, icon.height as usize],
         &icon.rgba,
     );
-    Some(ctx.load_texture("obsidia-logo", image, egui::TextureOptions::LINEAR))
+    Some(ctx.load_texture(name, image, egui::TextureOptions::LINEAR))
 }
 
 enum Msg {
@@ -300,6 +302,7 @@ enum FlashPage {
 
 struct App {
     logo: Option<egui::TextureHandle>,
+    small_logo: Option<egui::TextureHandle>,
     out: Out,
     rx: Receiver<Msg>,
 
@@ -427,7 +430,8 @@ impl App {
     fn create(ctx: &egui::Context, settings: Settings, journal: Journal) -> Self {
         let (tx, rx) = channel();
         Self {
-            logo: load_logo(ctx),
+            logo: load_logo(ctx, "obsidia-logo", ICON_PNG),
+            small_logo: load_logo(ctx, "obsidia-logo-small", SMALL_ICON_PNG),
             out: Out {
                 tx,
                 ctx: ctx.clone(),
@@ -1441,7 +1445,7 @@ impl App {
 
     fn header(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            if let Some(logo) = &self.logo {
+            if let Some(logo) = &self.small_logo {
                 ui.add(egui::Image::new(logo).fit_to_exact_size(egui::vec2(32.0, 32.0)));
             }
             ui.vertical(|ui| {
