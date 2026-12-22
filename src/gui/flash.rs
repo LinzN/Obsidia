@@ -401,12 +401,13 @@ impl App {
                 }
             };
             // errors can be several lines long
-            let message = |ui: &mut egui::Ui, text: &str| {
+            let message = |ui: &mut egui::Ui, text: RichText| {
                 ui.scope(|ui| {
                     ui.set_max_width(width.max(420.0));
-                    ui.add(egui::Label::new(RichText::new(text).weak()).wrap());
+                    ui.add(egui::Label::new(text).wrap());
                 });
             };
+            let weak = |text: &str| RichText::new(text).weak();
             match (&result, &self.job) {
                 (None, Some(job)) => {
                     ui.add(match job.percent {
@@ -420,14 +421,18 @@ impl App {
                             .strong(),
                     );
                     ui.add_space(4.0);
-                    message(ui, &job.status);
-                    ui.add(egui::Label::new(RichText::new(&job.detail).small().weak()).truncate());
-                    ui.add_space(10.0);
-                    ui.label(
-                        RichText::new(tr("Do not disconnect the device."))
-                            .color(ORANGE)
-                            .small(),
-                    );
+                    if job.action {
+                        message(ui, RichText::new(&job.status).color(ORANGE));
+                    } else {
+                        message(ui, weak(&job.status));
+                        ui.add(egui::Label::new(weak(&job.detail).small()).truncate());
+                        ui.add_space(10.0);
+                        ui.label(
+                            RichText::new(tr("Do not disconnect the device."))
+                                .color(ORANGE)
+                                .small(),
+                        );
+                    }
                     ui.add_space(14.0);
                     self.cancel_button(ui);
                 }
@@ -435,14 +440,14 @@ impl App {
                     ui.add(bar(1.0, GREEN));
                     ui.add_space(14.0);
                     ui.label(theme::title(tr("Congratulations!"), 18.0));
-                    message(ui, text);
+                    message(ui, weak(text));
                     finished(ui, tr("Done"));
                 }
                 (Some(Ended::Stopped(text)), _) => {
                     ui.add(bar(1.0, ORANGE));
                     ui.add_space(14.0);
                     ui.label(theme::title(tr("Flashing stopped"), 18.0));
-                    message(ui, text);
+                    message(ui, weak(text));
                     finished(ui, tr("Back"));
                 }
                 (Some(Ended::Failed(text)), _) => {
@@ -451,7 +456,7 @@ impl App {
                     ui.label(theme::title(tr("Flashing failed"), 18.0).color(RED));
                     egui::ScrollArea::vertical()
                         .max_height((ui.available_height() - 110.0).max(60.0))
-                        .show(ui, |ui| message(ui, text));
+                        .show(ui, |ui| message(ui, weak(text)));
                     finished(ui, tr("Back"));
                     ui.add_space(6.0);
                     if ui.button(tr("Enter DFU mode (assistant)")).clicked() {

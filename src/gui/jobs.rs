@@ -5,6 +5,7 @@ use super::*;
 use crate::download::is_cancelled;
 use crate::job::{Event, Report};
 use crate::system::KeepAwake;
+use eframe::egui::UserAttentionType;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 /// What it means to stop an operation half-way.
@@ -26,8 +27,9 @@ const PATIENCE: Duration = Duration::from_secs(30);
 pub(super) struct Job {
     pub kind: JobKind,
     pub title: String,
-    /// What is happening or what the user has to do.
+    /// What is happening or, with `action`, what the user has to do.
     pub status: String,
+    pub action: bool,
     /// The last message of the tool that is running.
     pub detail: String,
     pub percent: Option<f32>,
@@ -49,12 +51,16 @@ impl Job {
                 self.percent = Some(percent);
                 self.detail = format!("{percent:.0} %");
             }
-            Event::Status(text, percent) => {
-                self.status = text;
-                self.percent = percent;
-                self.detail.clear();
-            }
+            Event::Status(text, percent) => self.now(text, percent, false),
+            Event::Action(text) => self.now(text, None, true),
         }
+    }
+
+    fn now(&mut self, status: String, percent: Option<f32>, action: bool) {
+        self.status = status;
+        self.action = action;
+        self.percent = percent;
+        self.detail.clear();
     }
 }
 
@@ -136,6 +142,7 @@ impl App {
             kind,
             title: title.to_string(),
             status: tr("Starting ...").into(),
+            action: false,
             detail: String::new(),
             percent: None,
             started: Instant::now(),
@@ -158,6 +165,12 @@ impl App {
         match &event {
             Event::Log(line) => self.log(line.trim_end()),
             Event::Status(text, None) => self.log(format!("> {text}")),
+            Event::Action(text) => {
+                for line in text.lines().filter(|l| !l.is_empty()) {
+                    self.log(format!("> {line}"));
+                }
+                self.call_user(UserAttentionType::Critical);
+            }
             _ => {}
         }
         if let Some(job) = &mut self.job {
@@ -194,6 +207,7 @@ impl App {
             self.out.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return;
         }
+        self.call_user(UserAttentionType::Informational);
         // e.g. after installing the Apple drivers
         self.check_apple_service();
         self.refresh_local_files();
@@ -204,12 +218,19 @@ impl App {
         self.rescan();
     }
 
+    /// The icon in the taskbar blinks until somebody looks at the window.
+    fn call_user(&self, how: UserAttentionType) {
+        let ctx = &self.out.ctx;
+        if !ctx.input(|i| i.focused) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(how));
+        }
+    }
+
     fn stop_job(&mut self) {
         if let Some(job) = &mut self.job {
             job.cancel.store(true, Ordering::Relaxed);
             job.stopping.get_or_insert_with(Instant::now);
-            job.status = tr("Stopping ...").into();
-            job.percent = None;
+            job.now(tr("Stopping ...").into(), None, false);
         }
     }
 
@@ -381,6 +402,7 @@ mod tests {
             kind: JobKind::Flash,
             title: String::new(),
             status: String::new(),
+            action: false,
             detail: String::new(),
             percent: None,
             started: Instant::now(),

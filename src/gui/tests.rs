@@ -4,7 +4,7 @@ use super::devices::tests::device;
 use super::*;
 use crate::backup::BackupInfo;
 use crate::i18n;
-use eframe::egui::{ViewportCommand, ViewportEvent, ViewportId};
+use eframe::egui::{UserAttentionType, ViewportCommand, ViewportEvent, ViewportId};
 use egui_kittest::kittest::{NodeT, Queryable};
 use egui_kittest::Harness;
 
@@ -328,6 +328,42 @@ fn a_failure_is_shown_until_it_was_read() {
     w.app().start_job(JobKind::Harmless, "Backup", crash);
     w.wait(|app| app.job.is_none());
     assert!(w.sees("internal error"));
+}
+
+#[test]
+fn the_user_is_called_when_something_has_to_be_done() {
+    let mut w = Window::new();
+    let label = phone(1, "18.2").label();
+    w.start(JobKind::Flash);
+    w.app().flash_view = Some(FlashView {
+        label,
+        result: None,
+    });
+    w.draw();
+    assert!(w.sees("Do not disconnect the device."));
+
+    let restart = || {
+        Msg::Job(job::Event::Action(
+            "Force restart it\n\nHold the button".into(),
+        ))
+    };
+    w.app().handle(restart());
+    assert_eq!(w.draw(), [], "somebody is looking at the window");
+    assert!(w.sees("Hold the button"));
+    assert!(!w.sees("Do not disconnect the device."));
+
+    w.0.input_mut().focused = false;
+    w.draw();
+    w.app().handle(restart());
+    let blink = ViewportCommand::RequestUserAttention;
+    assert_eq!(w.draw(), [blink(UserAttentionType::Critical)]);
+    let status = job::Event::Status("Restarting".into(), None);
+    w.app().handle(Msg::Job(status));
+    assert_eq!(w.draw(), []);
+    assert!(w.sees("Do not disconnect the device."));
+    w.app()
+        .handle(Msg::JobDone(jobs::Ended::Failed("It did not work".into())));
+    assert_eq!(w.draw(), [blink(UserAttentionType::Informational)]);
 }
 
 #[test]
@@ -782,6 +818,14 @@ fn read_everything(language: &str, name: &'static str) {
         Some(42.0),
     )));
     check(&mut w, "job");
+    let steps = Family::IPhoneModern.recovery_steps().iter().map(|s| tr(s));
+    let steps = steps.collect::<Vec<_>>().join("\n");
+    w.app().handle(Msg::Job(job::Event::Action(steps)));
+    w.app().flash_view = Some(FlashView {
+        label: phone.label(),
+        result: None,
+    });
+    check(&mut w, "action");
     w.close();
     check(&mut w, "leaving");
     w.app().leaving = None;

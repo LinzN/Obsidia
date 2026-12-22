@@ -16,9 +16,11 @@ const SILENCE: Duration = Duration::from_secs(5 * 60);
 pub enum Event {
     /// A line for the log.
     Log(String),
-    /// What is happening or what the user has to do now, and how much of it
-    /// is done in percent.
+    /// What is happening, and how much of it is done in percent.
     Status(String, Option<f32>),
+    /// What the user has to do now, it does not go on without. The device may
+    /// be disconnected for it.
+    Action(String),
     /// How far the tool is with its current step.
     Percent(f32),
 }
@@ -43,6 +45,10 @@ impl Report {
         self.send(Event::Status(text.into(), None));
     }
 
+    pub fn ask(&self, text: impl Into<String>) {
+        self.send(Event::Action(text.into()));
+    }
+
     pub fn progress(&self, text: impl Into<String>, percent: Option<f32>) {
         self.send(Event::Status(text.into(), percent));
     }
@@ -58,6 +64,7 @@ impl Report {
         Report::new(move |event| {
             report.send(match event {
                 Event::Status(text, percent) => Event::Status(format!("{prefix}{text}"), percent),
+                Event::Action(text) => Event::Action(format!("{prefix}{text}")),
                 other => other,
             });
         })
@@ -234,7 +241,7 @@ mod tests {
         let report = Report::new(move |event| {
             sink.lock().unwrap().push(match event {
                 Event::Log(line) => line,
-                Event::Status(text, _) => format!("> {text}"),
+                Event::Status(text, _) | Event::Action(text) => format!("> {text}"),
                 Event::Percent(p) => format!("{p}"),
             })
         });

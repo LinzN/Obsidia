@@ -279,7 +279,7 @@ fn recorded(report: &Report, dev: &Device, ipsw: &Path, erase: bool) -> Report {
     Report::new(move |event| {
         let text = match &event {
             Event::Log(line) => Some(line.clone()),
-            Event::Status(text, None) => Some(format!("> {text}")),
+            Event::Status(text, None) | Event::Action(text) => Some(format!("> {text}")),
             Event::Status(..) | Event::Percent(_) => None,
         };
         if let (Some(text), Ok(mut file)) = (text, file.lock()) {
@@ -364,7 +364,7 @@ impl Job<'_> {
         if let Some(found) = wait(Duration::from_secs(15))? {
             return Ok(found);
         }
-        self.report.status(trf(
+        self.report.ask(trf(
             "Connect {} again - Obsidia continues automatically",
             &[&dev.label()],
         ));
@@ -390,7 +390,7 @@ impl Job<'_> {
             }
             if !shown {
                 shown = true;
-                self.report.status(trf(
+                self.report.ask(trf(
                     "Close {} (in the Task Manager, if necessary) - Obsidia continues automatically",
                     &[&apps.join(" + ")],
                 ));
@@ -432,18 +432,16 @@ impl Job<'_> {
         if found.is_none() {
             // A device that lost the connection in restore mode keeps showing
             // the progress bar and never comes back on its own.
-            let steps = Family::from_product(&dev.product)
-                .map(|f| {
-                    let steps = f.recovery_steps().iter().map(|s| tr(s));
-                    steps.collect::<Vec<_>>().join(" ")
-                })
-                .unwrap_or_default();
-            self.report.log(format!(
-                "The device did not come back by itself. Force restart it into recovery mode: {steps}"
-            ));
-            self.report.status(tr(
-                "Force restart the device into recovery mode - Obsidia continues automatically",
-            ));
+            let mut text =
+                tr("Force restart the device into recovery mode - Obsidia continues automatically")
+                    .to_string();
+            if let Some(family) = Family::from_product(&dev.product) {
+                text.push('\n');
+                for (i, step) in family.recovery_steps().iter().enumerate() {
+                    text.push_str(&format!("\n{}. {}", i + 1, tr(step)));
+                }
+            }
+            self.report.ask(text);
             found = wait(PATIENCE)?;
         }
         let Some(found) = found else {

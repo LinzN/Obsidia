@@ -170,7 +170,7 @@ fn console() -> (Report, ProgressBar) {
     let shown = bar.clone();
     let report = Report::new(move |event| match event {
         Event::Log(line) => shown.suspend(|| println!("{}", line.trim())),
-        Event::Status(text, None) => shown.suspend(|| println!("==> {text}")),
+        Event::Status(text, None) | Event::Action(text) => shown.suspend(|| println!("==> {text}")),
         Event::Status(text, Some(percent)) => {
             shown.set_message(text);
             shown.set_position(percent as u64);

@@ -1559,7 +1559,7 @@ impl App {
         if let Some(job) = &self.job {
             let time = format_duration(job.started.elapsed().as_secs());
             let text = format!("{} · {time} · {}", job.title, job.status);
-            line(ui, &text, theme::TEXT);
+            line(ui, &text, if job.action { ORANGE } else { theme::TEXT });
             return;
         }
         // what happened a while ago is less important than a problem now
