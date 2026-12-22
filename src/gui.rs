@@ -1,6 +1,9 @@
 //! Desktop GUI built with egui.
 
 mod device_pages;
+mod devices;
+mod flash;
+mod jobs;
 
 use crate::device::{self, Device, Mode};
 use crate::diagnostics::{self, Report};
@@ -9,15 +12,22 @@ use crate::firmware::{self, CatalogEntry, DeviceInfo, Firmware, Progress};
 use crate::guides::Family;
 use crate::i18n::{tr, trf};
 use crate::icons;
+use crate::ipsw::IpswInfo;
+use crate::journal::Journal;
 use crate::media;
+use crate::restore;
 use crate::settings::Settings;
 use crate::theme::{self, Surface, ACCENT, DANGER, GREEN, ORANGE, RED};
-use crate::updater::{self, Update};
+use crate::updater::{self, Installed, Update};
+use crate::{clock, crash, job, system};
 use device_pages::DevicePage;
+use devices::{Change, Devices, Found};
 use eframe::egui::{self, Color32, RichText, Stroke};
 use egui_extras::{Column, TableBuilder};
+use flash::{FlashRequest, FlashView, Selection};
 use indicatif::HumanBytes;
-use std::collections::HashMap;
+use jobs::{answered, dialog, Closing, Ended, Job, JobKind, Leaving};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -25,12 +35,22 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const SCAN_INTERVAL: Duration = Duration::from_millis(1500);
+/// A device needs a moment until the system has set it up. Only after this
+/// time something is wrong.
+const SETUP_TIME: Duration = Duration::from_secs(12);
+/// Apple signs and withdraws versions at any time, so the lists are loaded
+/// again after a while.
+const LIST_AGE: Duration = Duration::from_secs(6 * 60 * 60);
+const LIST_RETRY: Duration = Duration::from_secs(30);
 const LOG_LIMIT: usize = 5000;
+/// How long the status bar shows that something has worked.
+const NOTICE_TIME: Duration = Duration::from_secs(60);
 const MIRRANET_URL: &str = "https://mirranet.de";
 const GITHUB_URL: &str = "https://github.com/LinzN/obsidia";
 const ICON_PNG: &[u8] = include_bytes!("../assets/icon-256.png");
 
 pub fn run() -> anyhow::Result<()> {
+    crash::install();
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Obsidia")
         .with_inner_size([1280.0, 800.0])
@@ -61,25 +81,58 @@ fn load_logo(ctx: &egui::Context) -> Option<egui::TextureHandle> {
 }
 
 enum Msg {
-    Devices(Result<Vec<Device>, String>),
+    /// Devices in normal mode, and why others don't show up.
+    Normal(Found, Option<String>),
+    Recovery(Found),
     Catalog(Result<Vec<CatalogEntry>, String>),
     Firmwares(String, Result<DeviceInfo, String>),
     DlProgress(String, Progress),
-    DlDone(String, Result<PathBuf, String>),
+    DlDone(String, Ended, Option<PathBuf>),
     Log(String),
-    JobStatus(String),
-    JobDone(Result<String, String>),
+    Job(job::Event),
+    JobDone(Ended),
     UpdateChecked(Result<Option<Update>, String>, bool),
     UpdateProgress(u64, u64),
     UpdateDownloaded(Result<PathBuf, String>),
+    UpdateInstalled(Update, Result<Installed, String>),
     DriverStatus(drivers::Status),
+    LocalFirmware(Vec<firmware::LocalFirmware>),
     LocalFirmwareChanged,
+    /// What is in a firmware file.
+    Described(PathBuf, Result<IpswInfo, String>),
     AppleService(Option<device::ServiceState>),
     Diagnostics(String, Result<Report, String>),
-    FindMy(String, Option<bool>),
+    FindMy(String, Answer),
     Backups(Vec<crate::backup::BackupInfo>),
-    Encryption(String, Option<bool>),
+    Encryption(String, Answer),
     Apps(String, Result<Vec<crate::apps::App>, String>),
+    Notice(String, bool),
+}
+
+/// Answer of a device to a yes-or-no question.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Answer {
+    Asking,
+    Yes,
+    No,
+    Unknown,
+}
+
+impl From<Option<bool>> for Answer {
+    fn from(answer: Option<bool>) -> Self {
+        match answer {
+            Some(true) => Answer::Yes,
+            Some(false) => Answer::No,
+            None => Answer::Unknown,
+        }
+    }
+}
+
+/// Message in the status bar.
+struct Notice {
+    text: String,
+    error: bool,
+    since: Instant,
 }
 
 /// Sender that also wakes up the UI.
@@ -102,6 +155,38 @@ enum Load<T> {
     Failed(String),
 }
 
+/// Firmware of one model. It is loaded again from time to time, the old list
+/// stays visible meanwhile.
+struct FirmwareList {
+    state: Load<DeviceInfo>,
+    loading: bool,
+    /// When to load it again.
+    due: Instant,
+}
+
+/// One way of looking for devices, repeated all the time.
+#[derive(Default)]
+struct Scan {
+    running: bool,
+    last: Option<Instant>,
+}
+
+impl Scan {
+    /// Whether to start the next one now.
+    fn starts(&mut self, interval: Duration) -> bool {
+        if self.running || self.last.is_some_and(|t| t.elapsed() < interval) {
+            return false;
+        }
+        self.running = true;
+        true
+    }
+
+    fn ended(&mut self) {
+        self.running = false;
+        self.last = Some(Instant::now());
+    }
+}
+
 struct Download {
     /// e.g. "iPhone 14 Pro - 27.2.1 (24B156)"
     label: String,
@@ -115,43 +200,8 @@ struct Download {
 /// A download that ended, shown in the downloads window.
 struct FinishedDownload {
     label: String,
-    result: Result<PathBuf, String>,
-}
-
-#[derive(PartialEq, Clone, Copy)]
-enum JobKind {
-    Flash,
-    Other,
-}
-
-struct Job {
-    kind: JobKind,
-    title: String,
-    status: String,
-    percent: Option<f32>,
-    started: Instant,
-}
-
-#[derive(Clone)]
-enum FlashSource {
-    Firmware(Firmware),
-    Local(PathBuf),
-}
-
-struct FlashRequest {
-    device: Device,
-    source: FlashSource,
-    label: String,
-    erase: bool,
-    /// Other connected devices the same firmware fits, and whether to
-    /// flash them as well (one after another).
-    others: Vec<(Device, bool)>,
-}
-
-/// Full-size progress / result view shown in place of the firmware list.
-struct FlashView {
-    label: String,
-    result: Option<Result<String, String>>,
+    result: Ended,
+    file: Option<PathBuf>,
 }
 
 enum UpdateState {
@@ -164,6 +214,11 @@ enum UpdateState {
         total: u64,
         cancel: Arc<AtomicBool>,
     },
+    /// Downloaded, but something is running that must not be interrupted.
+    Ready(Update, PathBuf),
+    Installing(Update),
+    /// Installed; used from the next start on.
+    Installed(Update),
     Failed(Option<Update>, String),
 }
 
@@ -183,6 +238,8 @@ struct DriverPanel {
 struct DfuAssistant {
     family: Family,
     state: DfuState,
+    /// The other devices, as they were at the beginning.
+    before: Vec<Device>,
 }
 
 enum DfuState {
@@ -216,6 +273,7 @@ enum LocalStatus {
     Expired,
     Checking,
     Unknown,
+    Damaged,
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -233,13 +291,6 @@ enum FlashPage {
     Guide,
 }
 
-/// What the Flash button will install.
-#[derive(Clone, PartialEq)]
-enum Selection {
-    Firmware(String), // firmware URL
-    Local(PathBuf),
-}
-
 struct App {
     logo: Option<egui::TextureHandle>,
     out: Out,
@@ -249,32 +300,46 @@ struct App {
     page: FlashPage,
 
     missing_tools: Vec<&'static str>,
-    devices: Vec<Device>,
-    selected_device: Option<String>,
-    scanning: bool,
-    last_scan: Option<Instant>,
-    scan_error: Option<String>,
+    devices: Devices,
+    normal_scan: Scan,
+    recovery_scan: Scan,
+    /// Why a connected device does not show up, and since when.
+    problem: Option<(String, Instant)>,
 
     catalog: Option<Load<Vec<CatalogEntry>>>,
     browse: Option<CatalogEntry>,
     search: String,
-    firmwares: HashMap<String, Load<DeviceInfo>>,
+    firmwares: HashMap<String, FirmwareList>,
     show_unsigned: bool,
     downloads: HashMap<String, Download>,
     finished_downloads: Vec<FinishedDownload>,
     show_downloads: bool,
+    /// Automatic downloads that were started. Each is only tried once, as the
+    /// user may have cancelled it.
+    prefetched: HashSet<String>,
     local_files: Vec<firmware::LocalFirmware>,
+    local_scan: Scan,
+    /// The folder has changed while it was being read.
+    local_again: bool,
     clean_pending: bool,
+    confirm_delete_firmware: Option<firmware::LocalFirmware>,
 
     selection: Option<Selection>,
+    /// What is in the selected files; `None` while they are being read.
+    described: HashMap<PathBuf, Option<Result<IpswInfo, String>>>,
     erase: bool,
 
     job: Option<Job>,
+    leaving: Option<Leaving>,
+    closing: Closing,
+    /// The operation that failed last, and why.
+    failure: Option<(String, String)>,
     flash_view: Option<FlashView>,
     log: Vec<String>,
+    journal: Journal,
     show_log: bool,
     pending_flash: Option<FlashRequest>,
-    notice: Option<(String, bool)>,
+    notice: Option<Notice>,
 
     update: Option<UpdateState>,
     update_dismissed: bool,
@@ -289,29 +354,69 @@ struct App {
     /// Windows: state of the Apple Mobile Device Service.
     apple_service: Option<device::ServiceState>,
     diag: HashMap<String, DiagState>,
-    /// "Find My" state per device key (None while it is being read).
-    find_my: HashMap<String, Option<bool>>,
+    /// Whether "Find My" is on, per device key.
+    find_my: HashMap<String, Answer>,
     device_page: DevicePage,
     backups: Option<Vec<crate::backup::BackupInfo>>,
     backups_loading: bool,
     backup_restore: Option<device_pages::RestoreDialog>,
     confirm_delete_backup: Option<crate::backup::BackupInfo>,
-    encryption: HashMap<String, Option<bool>>,
+    encryption: HashMap<String, Answer>,
     enc_dialog: Option<device_pages::EncryptionDialog>,
     apps: HashMap<String, device_pages::AppsState>,
     apps_filter: String,
-    confirm_uninstall: Option<crate::apps::App>,
+    confirm_uninstall: Option<(Device, crate::apps::App)>,
     console: Option<device_pages::Console>,
 }
 
 impl App {
+    /// The window with everything that runs in the background.
     fn new(ctx: &egui::Context) -> Self {
-        theme::apply(ctx);
-        let settings = Settings::load();
+        let (settings, problem) = Settings::load();
         crate::i18n::set_language(&settings.language);
         firmware::set_firmware_dir(settings.firmware_dir.clone());
+        let mut app = Self::create(ctx, settings, Journal::open());
+        app.log(format!("Obsidia {} started", updater::CURRENT_VERSION));
+        if let Some(problem) = problem {
+            app.log(problem.as_str());
+            app.warn(problem);
+        }
+        if updater::auto_check_enabled() && app.settings.check_updates {
+            app.check_for_updates(false);
+        }
+        app.refresh_local_files();
+        app.check_apple_service();
+        app.spawn(|out| {
+            let moved = answered(|| Ok(firmware::migrate_user_firmware())).unwrap_or(0);
+            if moved > 0 {
+                out.send(Msg::Log(format!(
+                    "Moved {moved} firmware file(s) to {}",
+                    firmware::default_firmware_dir().display()
+                )));
+                out.send(Msg::LocalFirmwareChanged);
+            }
+            for part in answered(|| Ok(firmware::remove_abandoned_downloads())).unwrap_or_default()
+            {
+                out.send(Msg::Log(format!(
+                    "Deleted an unfinished download from more than a month ago: {}",
+                    part.display()
+                )));
+            }
+        });
+        // a damaged installation should not be noticed only when flashing
+        app.spawn(|out| {
+            for problem in answered(|| Ok(device::unusable_tools())).unwrap_or_default() {
+                out.send(Msg::Notice(problem, true));
+            }
+        });
+        app
+    }
+
+    /// Only the window.
+    fn create(ctx: &egui::Context, settings: Settings, journal: Journal) -> Self {
+        theme::apply(ctx);
         let (tx, rx) = channel();
-        let mut app = Self {
+        Self {
             logo: load_logo(ctx),
             out: Out {
                 tx,
@@ -321,11 +426,10 @@ impl App {
             tab: Tab::Flash,
             page: FlashPage::SmartFlash,
             missing_tools: device::missing_tools(),
-            devices: Vec::new(),
-            selected_device: None,
-            scanning: false,
-            last_scan: None,
-            scan_error: None,
+            devices: Devices::default(),
+            normal_scan: Scan::default(),
+            recovery_scan: Scan::default(),
+            problem: None,
             catalog: None,
             browse: None,
             search: String::new(),
@@ -334,13 +438,22 @@ impl App {
             downloads: HashMap::new(),
             finished_downloads: Vec::new(),
             show_downloads: false,
+            prefetched: HashSet::new(),
             local_files: Vec::new(),
+            local_scan: Scan::default(),
+            local_again: false,
             clean_pending: false,
+            confirm_delete_firmware: None,
             selection: None,
-            erase: true,
+            described: HashMap::new(),
+            erase: false,
             job: None,
+            leaving: None,
+            closing: Closing::No,
+            failure: None,
             flash_view: None,
-            log: vec![format!("Obsidia {} started", env!("CARGO_PKG_VERSION"))],
+            log: Vec::new(),
+            journal,
             show_log: false,
             pending_flash: None,
             notice: None,
@@ -367,23 +480,7 @@ impl App {
             apps_filter: String::new(),
             confirm_uninstall: None,
             console: None,
-        };
-        if updater::auto_check_enabled() && app.settings.check_updates {
-            app.check_for_updates(false);
         }
-        app.refresh_local_files();
-        app.check_apple_service();
-        app.spawn(|out| {
-            let moved = firmware::migrate_user_firmware();
-            if moved > 0 {
-                out.send(Msg::Log(format!(
-                    "Moved {moved} firmware file(s) to {}",
-                    firmware::default_firmware_dir().display()
-                )));
-                out.send(Msg::LocalFirmwareChanged);
-            }
-        });
-        app
     }
 
     fn spawn(&self, f: impl FnOnce(Out) + Send + 'static) {
@@ -392,15 +489,32 @@ impl App {
     }
 
     fn log(&mut self, line: impl Into<String>) {
-        self.log.push(line.into());
+        let line = line.into();
+        self.journal.write(&line);
+        self.log.push(format!("{}  {line}", clock::time()));
         if self.log.len() > LOG_LIMIT {
             self.log.drain(..self.log.len() - LOG_LIMIT);
         }
     }
 
+    fn inform(&mut self, text: impl Into<String>) {
+        self.notify(text.into(), false);
+    }
+
+    fn warn(&mut self, text: impl Into<String>) {
+        self.notify(text.into(), true);
+    }
+
+    fn notify(&mut self, text: String, error: bool) {
+        self.notice = Some(Notice {
+            text,
+            error,
+            since: Instant::now(),
+        });
+    }
+
     fn device(&self) -> Option<&Device> {
-        let key = self.selected_device.as_deref()?;
-        self.devices.iter().find(|d| d.key() == key)
+        self.devices.current()
     }
 
     fn device_product(&self) -> Option<String> {
@@ -409,19 +523,34 @@ impl App {
             .filter(|p| p != "?")
     }
 
-    fn model_name(&self, product: &str) -> Option<&str> {
-        match self.firmwares.get(product) {
-            Some(Load::Ready(info)) => Some(&info.name),
+    /// The firmware list of a model, if it is loaded.
+    fn info(&self, product: &str) -> Option<&DeviceInfo> {
+        match &self.firmwares.get(product)?.state {
+            Load::Ready(info) => Some(info),
             _ => None,
         }
     }
 
-    fn busy(&self) -> bool {
-        self.job.is_some()
+    fn model_name(&self, product: &str) -> Option<&str> {
+        self.info(product).map(|i| i.name.as_str())
     }
 
+    /// Reads the firmware folder in the background, it can be on a network
+    /// drive.
     fn refresh_local_files(&mut self) {
-        self.local_files = firmware::local_firmware();
+        if !self.local_scan.starts(Duration::ZERO) {
+            self.local_again = true;
+            return;
+        }
+        self.spawn(|out| {
+            let files = answered(|| Ok(firmware::local_firmware())).unwrap_or_default();
+            out.send(Msg::LocalFirmware(files));
+        });
+    }
+
+    fn show_local_files(&mut self, files: Vec<firmware::LocalFirmware>) {
+        self.local_scan.ended();
+        self.local_files = files;
         // Look up the signing status of every downloaded firmware.
         let products: Vec<String> = self
             .local_files
@@ -432,13 +561,19 @@ impl App {
             self.ensure_firmwares(&p);
         }
         self.clean_pending = true;
+        if std::mem::take(&mut self.local_again) {
+            self.refresh_local_files();
+        }
     }
 
     fn local_status(&self, file: &firmware::LocalFirmware) -> LocalStatus {
+        if file.damaged {
+            return LocalStatus::Damaged;
+        }
         let (Some(product), Some(build)) = (&file.product, &file.buildid) else {
             return LocalStatus::Unknown;
         };
-        match self.firmwares.get(product) {
+        match self.firmwares.get(product).map(|l| &l.state) {
             Some(Load::Ready(info)) => match info.firmwares.iter().find(|f| &f.buildid == build) {
                 Some(fw) if fw.signed => LocalStatus::Signed,
                 Some(_) => LocalStatus::Expired,
@@ -449,12 +584,9 @@ impl App {
         }
     }
 
-    /// Delete downloaded firmware that Apple no longer signs. Files that are
-    /// selected for flashing or in use by a running job are kept.
-    fn remove_expired(&mut self, reason: &str) -> usize {
-        if self.busy() {
-            return 0;
-        }
+    /// Delete downloaded firmware that Apple no longer signs. The file that is
+    /// selected for flashing is kept.
+    fn remove_expired(&mut self) {
         let expired: Vec<PathBuf> = self
             .local_files
             .iter()
@@ -462,23 +594,28 @@ impl App {
             .filter(|f| self.selection != Some(Selection::Local(f.path.clone())))
             .map(|f| f.path.clone())
             .collect();
-        let mut removed = 0;
-        for path in expired {
-            match firmware::delete_local(&path) {
-                Ok(()) => {
-                    removed += 1;
-                    self.log(format!(
-                        "{reason}: removed {} (no longer signed)",
-                        path.display()
-                    ));
+        self.delete_firmware(expired);
+    }
+
+    /// Deletes files in the background: they are large, and Windows can keep
+    /// them locked for a while.
+    fn delete_firmware(&mut self, files: Vec<PathBuf>) {
+        if files.is_empty() {
+            return;
+        }
+        self.start_job(JobKind::Fixed, tr("Delete firmware"), move |_, report| {
+            let mut failed = Vec::new();
+            for file in &files {
+                match firmware::delete_local(file) {
+                    Ok(()) => report.log(format!("Deleted {}", file.display())),
+                    Err(e) => failed.push(format!("{}: {e:#}", file.display())),
                 }
-                Err(e) => self.log(format!("Could not delete {}: {e}", path.display())),
             }
-        }
-        if removed > 0 {
-            self.local_files = firmware::local_firmware();
-        }
-        removed
+            if !failed.is_empty() {
+                anyhow::bail!(failed.join("\n"));
+            }
+            Ok(trf("{} firmware file(s) deleted.", &[&files.len()]))
+        });
     }
 
     fn auto_clean(&mut self) {
@@ -494,234 +631,217 @@ impl App {
             return;
         }
         self.clean_pending = false;
-        self.remove_expired(tr("Auto-clean"));
+        self.remove_expired();
     }
 
     fn process_messages(&mut self) {
         while let Ok(msg) = self.rx.try_recv() {
-            match msg {
-                Msg::Devices(res) => {
-                    self.scanning = false;
-                    self.last_scan = Some(Instant::now());
-                    match res {
-                        Ok(devs) => {
-                            self.scan_error = None;
-                            for d in &devs {
-                                if !self.devices.iter().any(|o| o.key() == d.key()) {
-                                    self.log(format!(
-                                        "Connected: {} {} [{}]",
-                                        d.kind(),
-                                        d.product,
-                                        d.mode
-                                    ));
-                                }
-                            }
-                            let gone: Vec<String> = self
-                                .devices
-                                .iter()
-                                .filter(|o| !devs.iter().any(|d| d.key() == o.key()))
-                                .map(|o| format!("Disconnected: {} {}", o.kind(), o.product))
-                                .collect();
-                            for g in gone {
-                                self.log(g);
-                            }
-                            self.devices = devs;
-                            if self.device().is_none() {
-                                self.selected_device =
-                                    self.devices.first().map(|d| d.key().to_string());
-                            }
+            self.handle(msg);
+        }
+    }
+
+    fn handle(&mut self, msg: Msg) {
+        match msg {
+            Msg::Normal(found, problem) => {
+                self.normal_scan.ended();
+                self.problem = match (problem, self.problem.take()) {
+                    (Some(new), Some((old, since))) if new == old => Some((old, since)),
+                    (Some(new), _) => Some((new, Instant::now())),
+                    (None, _) => None,
+                };
+                let changes = self.devices.found_normal(found);
+                self.devices_changed(changes);
+            }
+            Msg::Recovery(found) => {
+                self.recovery_scan.ended();
+                let changes = self.devices.found_recovery(found);
+                self.devices_changed(changes);
+            }
+            Msg::Catalog(res) => {
+                self.catalog = Some(match res {
+                    Ok(c) => Load::Ready(c),
+                    Err(e) => Load::Failed(e),
+                })
+            }
+            Msg::Firmwares(product, res) => self.show_firmwares(product, res),
+            Msg::DlProgress(url, p) => {
+                if let Some(d) = self.downloads.get_mut(&url) {
+                    if let Progress::Downloading { done, .. } = p {
+                        let (at, bytes) = d.sample;
+                        let dt = at.elapsed().as_secs_f64();
+                        if dt >= 1.0 {
+                            // a resumed download starts above zero
+                            let now = done.saturating_sub(bytes) as f64 / dt;
+                            d.speed = if d.speed == 0.0 {
+                                now
+                            } else {
+                                d.speed * 0.7 + now * 0.3
+                            };
+                            d.sample = (Instant::now(), done);
                         }
-                        Err(e) => self.scan_error = Some(e),
+                    }
+                    d.progress = p;
+                }
+            }
+            Msg::DlDone(url, ended, file) => self.download_done(&url, ended, file),
+            Msg::Log(line) => self.log(line),
+            Msg::Notice(text, error) => {
+                self.log(text.as_str());
+                self.notify(text, error);
+            }
+            Msg::Job(event) => self.job_event(event),
+            Msg::JobDone(ended) => self.job_done(ended),
+            Msg::UpdateChecked(res, manual) => {
+                self.update = Some(match res {
+                    Ok(Some(update)) => {
+                        self.log(format!("Update available: Obsidia {}", update.version));
+                        self.update_dismissed = false;
+                        UpdateState::Available(update)
+                    }
+                    Ok(None) => {
+                        if manual {
+                            self.inform(tr("Obsidia is up to date."));
+                        }
+                        UpdateState::UpToDate
+                    }
+                    Err(e) => {
+                        self.log(format!("Update check failed: {e}"));
+                        if manual {
+                            self.warn(trf("Update check failed: {}", &[&e]));
+                        }
+                        UpdateState::Failed(None, e)
+                    }
+                });
+            }
+            Msg::LocalFirmware(files) => self.show_local_files(files),
+            Msg::LocalFirmwareChanged => self.refresh_local_files(),
+            Msg::Described(path, info) => {
+                if let Err(e) = &info {
+                    self.log(format!("{}: {e}", path.display()));
+                }
+                if let Ok(info) = &info {
+                    for product in &info.products {
+                        if self.devices.list().iter().any(|d| d.product == *product) {
+                            self.ensure_firmwares(product);
+                        }
                     }
                 }
-                Msg::Catalog(res) => {
-                    self.catalog = Some(match res {
-                        Ok(c) => Load::Ready(c),
-                        Err(e) => Load::Failed(e),
-                    })
-                }
-                Msg::Firmwares(product, res) => {
-                    let state = match res {
-                        Ok(info) => Load::Ready(info),
-                        Err(e) => {
-                            self.log(format!("Firmware list for {product} failed: {e}"));
-                            Load::Failed(e)
-                        }
-                    };
-                    self.firmwares.insert(product.clone(), state);
-                    self.clean_pending = true;
-                    self.prefetch(&product);
-                }
-                Msg::DlProgress(url, p) => {
-                    if let Some(d) = self.downloads.get_mut(&url) {
-                        if let Progress::Downloading { done, .. } = p {
-                            let (at, bytes) = d.sample;
-                            let dt = at.elapsed().as_secs_f64();
-                            if dt >= 1.0 {
-                                // a resumed download starts above zero
-                                let now = done.saturating_sub(bytes) as f64 / dt;
-                                d.speed = if d.speed == 0.0 {
-                                    now
-                                } else {
-                                    d.speed * 0.7 + now * 0.3
-                                };
-                                d.sample = (Instant::now(), done);
-                            }
-                        }
-                        d.progress = p;
-                    }
-                }
-                Msg::DlDone(url, res) => {
-                    let label = self
-                        .downloads
-                        .remove(&url)
-                        .map(|d| d.label)
-                        .unwrap_or_default();
-                    match &res {
-                        Ok(path) => self.log(format!("Download complete: {}", path.display())),
-                        Err(e) => self.log(format!("Download failed: {e}")),
-                    }
-                    self.finished_downloads
-                        .insert(0, FinishedDownload { label, result: res });
-                    self.finished_downloads.truncate(5);
-                    self.refresh_local_files();
-                }
-                Msg::Log(line) => {
-                    if let Some(job) = &mut self.job {
-                        if let Some(p) = parse_percent(&line) {
-                            job.percent = Some(p);
-                        }
-                        job.status = line.clone();
-                    }
-                    self.log(line);
-                }
-                Msg::JobStatus(s) => {
-                    if let Some(job) = &mut self.job {
-                        job.status = s;
-                        job.percent = None;
-                    }
-                }
-                Msg::UpdateChecked(res, manual) => {
-                    self.update = Some(match res {
-                        Ok(Some(update)) => {
-                            self.log(format!("Update available: Obsidia {}", update.version));
-                            self.update_dismissed = false;
-                            UpdateState::Available(update)
-                        }
-                        Ok(None) => {
-                            if manual {
-                                self.notice = Some((tr("Obsidia is up to date.").into(), false));
-                            }
-                            UpdateState::UpToDate
-                        }
-                        Err(e) => {
-                            self.log(format!("Update check failed: {e}"));
-                            if manual {
-                                self.notice = Some((format!("Update check failed: {e}"), true));
-                            }
-                            UpdateState::Failed(None, e)
-                        }
-                    });
-                }
-                Msg::LocalFirmwareChanged => self.refresh_local_files(),
-                Msg::AppleService(state) => self.apple_service = state,
-                Msg::Backups(list) => {
-                    self.backups = Some(list);
-                    self.backups_loading = false;
-                }
-                Msg::Encryption(key, state) => {
-                    self.encryption.insert(key, state);
-                }
-                Msg::Apps(key, result) => {
-                    let state = self.apps.entry(key).or_insert(device_pages::AppsState {
-                        list: None,
-                        loading: false,
-                    });
+                self.described.insert(path, Some(info));
+            }
+            Msg::AppleService(state) => self.apple_service = state,
+            Msg::Backups(list) => {
+                self.backups = Some(list);
+                self.backups_loading = false;
+            }
+            Msg::Encryption(key, state) => {
+                self.encryption.insert(key, state);
+            }
+            Msg::Apps(key, result) => {
+                let state = self.apps.entry(key).or_insert(device_pages::AppsState {
+                    list: None,
+                    loading: false,
+                });
+                state.loading = false;
+                state.list = Some(result);
+            }
+            Msg::FindMy(key, state) => {
+                self.find_my.insert(key, state);
+            }
+            Msg::Diagnostics(key, result) => {
+                if let Some(state) = self.diag.get_mut(&key) {
                     state.loading = false;
-                    state.list = Some(result);
+                    state.fetched = Instant::now();
+                    state.report = Some(result);
                 }
-                Msg::FindMy(key, state) => {
-                    self.find_my.insert(key, state);
+            }
+            Msg::DriverStatus(status) => {
+                if let Some(panel) = &mut self.drivers {
+                    panel.remove_store = status.store_app;
+                    panel.status = Some(status);
                 }
-                Msg::Diagnostics(key, result) => {
-                    if let Some(state) = self.diag.get_mut(&key) {
-                        state.loading = false;
-                        state.fetched = Instant::now();
-                        state.report = Some(result);
+            }
+            Msg::UpdateProgress(d, t) => {
+                if let Some(UpdateState::Downloading { done, total, .. }) = &mut self.update {
+                    *done = d;
+                    *total = t;
+                }
+            }
+            Msg::UpdateDownloaded(res) => {
+                let (update, cancel) = match self.update.take() {
+                    Some(UpdateState::Downloading { update, cancel, .. }) => (update, cancel),
+                    other => {
+                        self.update = other;
+                        return;
                     }
-                }
-                Msg::DriverStatus(status) => {
-                    if let Some(panel) = &mut self.drivers {
-                        panel.remove_store = status.store_app;
-                        panel.status = Some(status);
+                };
+                match res {
+                    Err(_) if cancel.load(Ordering::Relaxed) => {
+                        self.update = Some(UpdateState::Available(update));
                     }
-                }
-                Msg::UpdateProgress(d, t) => {
-                    if let Some(UpdateState::Downloading { done, total, .. }) = &mut self.update {
-                        *done = d;
-                        *total = t;
-                    }
-                }
-                Msg::UpdateDownloaded(res) => {
-                    let update = match self.update.take() {
-                        Some(UpdateState::Downloading { update, .. }) => Some(update),
-                        _ => None,
-                    };
-                    match res {
-                        Ok(path) => match updater::install(&path) {
-                            Ok(()) => {
-                                self.log(format!("Starting installer {}", path.display()));
-                                self.out.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                            }
-                            Err(e) => {
-                                self.log(format!("Update failed: {e:#}"));
-                                self.update = Some(UpdateState::Failed(update, format!("{e:#}")));
-                            }
-                        },
-                        Err(e) => {
-                            self.log(format!("Update download failed: {e}"));
-                            self.update = Some(UpdateState::Failed(update, e));
+                    Ok(path) => {
+                        self.update = Some(UpdateState::Ready(update, path));
+                        self.update_dismissed = false;
+                        if self.job.is_none() {
+                            self.install_update();
                         }
                     }
+                    Err(e) => {
+                        self.log(format!("Update download failed: {e}"));
+                        self.update = Some(UpdateState::Failed(Some(update), e));
+                    }
                 }
-                Msg::JobDone(res) => {
-                    // e.g. after installing the Apple drivers
-                    self.check_apple_service();
-                    let job = self.job.take();
-                    let title = job.as_ref().map(|j| j.title.clone()).unwrap_or_default();
-                    match &res {
-                        Ok(msg) => {
-                            self.log(format!("{title}: {msg}"));
-                            self.notice = Some((msg.clone(), false));
-                        }
-                        Err(e) => {
-                            self.log(format!("{title} failed: {e}"));
-                            self.notice = Some((format!("{title} failed: {e}"), true));
-                        }
-                    }
-                    if job.is_some_and(|j| j.kind == JobKind::Flash) {
-                        if let Some(view) = &mut self.flash_view {
-                            view.result = Some(res);
-                        }
-                    }
-                    self.refresh_local_files();
-                    // lists may have changed (installed apps, new backups)
-                    self.apps.clear();
-                    self.encryption.clear();
-                    if self.device_page == DevicePage::Backups {
-                        self.load_backups();
-                    } else {
-                        self.backups = None;
-                    }
-                    self.last_scan = None; // rescan right away
+            }
+            Msg::UpdateInstalled(update, res) => match res {
+                Ok(Installed::Close) => {
+                    self.log("The installer has been started");
+                    self.out.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                Ok(Installed::Done) => {
+                    self.log(format!("Obsidia {} is installed", update.version));
+                    self.update = Some(UpdateState::Installed(update));
+                }
+                Err(e) => {
+                    self.log(format!("Update failed: {e}"));
+                    self.update = Some(UpdateState::Failed(Some(update), e));
+                }
+            },
+        }
+    }
+
+    fn devices_changed(&mut self, changes: Vec<Change>) {
+        for change in changes {
+            match change {
+                Change::Connected(d) => self.log(format!(
+                    "Connected: {} {} [{}]",
+                    d.label(),
+                    d.product,
+                    d.mode
+                )),
+                Change::Restarted(d) => {
+                    self.log(format!("{} is now in {} mode", d.label(), d.mode))
+                }
+                Change::Disconnected(d) => {
+                    self.log(format!("Disconnected: {}", d.label()));
+                    // the answers may be different next time
+                    self.find_my.remove(d.key());
+                    self.encryption.remove(d.key());
+                    self.apps.remove(d.key());
+                    self.diag.remove(d.key());
                 }
             }
         }
+        self.prefetch();
+    }
+
+    /// Looks for devices again right away.
+    fn rescan(&mut self) {
+        self.normal_scan.last = None;
+        self.recovery_scan.last = None;
     }
 
     fn maybe_scan(&mut self) {
         // Never poll the device while a job (restore / backup) is running.
-        if self.scanning || self.busy() || !self.missing_tools.is_empty() {
+        if self.busy() || !self.missing_tools.is_empty() {
             return;
         }
         // poll every second while the DFU assistant is waiting for the device
@@ -730,57 +850,121 @@ impl App {
         } else {
             SCAN_INTERVAL
         };
-        if self.last_scan.is_some_and(|t| t.elapsed() < interval) {
+        // Both ways on their own: looking for a device in recovery mode takes
+        // several seconds if there is none.
+        if self.normal_scan.starts(interval) {
+            let known: Vec<Device> = self.devices.in_recovery().cloned().collect();
+            self.spawn(move |out| {
+                let found = answered(device::normal_devices);
+                let problem = found.as_ref().ok().and_then(|normal| {
+                    let all = [normal.as_slice(), &known].concat();
+                    answered(|| Ok(device::connection_problem(&all))).unwrap_or(None)
+                });
+                out.send(Msg::Normal(found, problem));
+            });
+        }
+        if self.recovery_scan.starts(interval) {
+            self.spawn(|out| out.send(Msg::Recovery(answered(device::recovery_devices))));
+        }
+    }
+
+    /// Why no device is shown, or a connected one is missing.
+    fn device_problem(&self) -> Option<&str> {
+        if self.busy() {
+            return None; // nobody has looked for a while
+        }
+        let problem = self.problem.as_ref();
+        self.devices.error().or_else(|| {
+            problem
+                .filter(|(_, since)| since.elapsed() > SETUP_TIME)
+                .map(|(text, _)| text.as_str())
+        })
+    }
+
+    /// Loads the firmware list of a model if it is missing or too old.
+    fn ensure_firmwares(&mut self, product: &str) {
+        let list = self
+            .firmwares
+            .entry(product.to_string())
+            .or_insert_with(|| FirmwareList {
+                state: Load::Loading,
+                loading: false,
+                due: Instant::now(),
+            });
+        if list.loading || Instant::now() < list.due {
             return;
         }
-        self.scanning = true;
-        self.spawn(|out| {
-            out.send(Msg::Devices(
-                device::all_devices().map_err(|e| format!("{e:#}")),
-            ))
+        list.loading = true;
+        let product = product.to_string();
+        self.spawn(move |out| {
+            let res = answered(|| firmware::fetch_device_info(&product));
+            out.send(Msg::Firmwares(product, res));
         });
     }
 
-    fn ensure_firmwares(&mut self, product: &str) {
-        if self.firmwares.contains_key(product) {
-            return;
+    fn show_firmwares(&mut self, product: String, res: Result<DeviceInfo, String>) {
+        let age = if res.is_ok() { LIST_AGE } else { LIST_RETRY };
+        let due = Instant::now() + age;
+        if let Err(e) = &res {
+            self.log(format!("Firmware list for {product} failed: {e}"));
         }
-        self.firmwares.insert(product.to_string(), Load::Loading);
-        let product = product.to_string();
-        self.spawn(move |out| {
-            let res = firmware::fetch_device_info(&product).map_err(|e| format!("{e:#}"));
-            out.send(Msg::Firmwares(product, res));
-        });
+        let state = match (res, self.firmwares.remove(&product)) {
+            (Ok(info), _) => Load::Ready(info),
+            // better an old list than none
+            (
+                Err(_),
+                Some(FirmwareList {
+                    state: Load::Ready(info),
+                    ..
+                }),
+            ) => Load::Ready(info),
+            (Err(e), _) => Load::Failed(e),
+        };
+        self.firmwares.insert(
+            product,
+            FirmwareList {
+                state,
+                loading: false,
+                due,
+            },
+        );
+        self.clean_pending = true;
+        self.prefetch();
     }
 
     fn ensure_catalog(&mut self) {
         if self.catalog.is_none() {
             self.catalog = Some(Load::Loading);
-            self.spawn(|out| {
-                out.send(Msg::Catalog(
-                    firmware::fetch_catalog().map_err(|e| format!("{e:#}")),
-                ))
-            });
+            self.spawn(|out| out.send(Msg::Catalog(answered(firmware::fetch_catalog))));
         }
     }
 
-    /// Starts downloading the newest signed firmware for `product` if the
-    /// setting is on and it is not on this computer yet.
-    fn prefetch(&mut self, product: &str) {
-        if !self.settings.auto_download || !self.devices.iter().any(|d| d.product == product) {
+    /// Starts downloading the newest signed firmware for the connected devices
+    /// if the setting is on and it is not on this computer yet.
+    fn prefetch(&mut self) {
+        if !self.settings.auto_download {
             return;
         }
-        let Some(Load::Ready(info)) = self.firmwares.get(product) else {
-            return;
-        };
-        let Some(fw) = info.firmwares.iter().find(|f| f.signed).cloned() else {
-            return;
-        };
-        let present = firmware::firmware_dir().is_ok_and(|d| d.join(fw.file_name()).is_file());
-        if !present && !self.downloads.contains_key(&fw.url) {
+        let devices = self.devices.list().iter();
+        let products: HashSet<String> = devices
+            .map(|d| d.product.clone())
+            .filter(|p| p != "?")
+            .collect();
+        for product in products {
+            self.ensure_firmwares(&product);
+            let Some(info) = self.info(&product) else {
+                continue;
+            };
+            let Some(fw) = info.firmwares.iter().find(|f| f.signed).cloned() else {
+                continue;
+            };
+            let name = info.name.clone();
+            if !self.prefetched.insert(fw.url.clone()) || fw.is_cached() {
+                continue;
+            }
             self.log(format!(
-                "Downloading {} {} in the background (automatic download)",
-                info.name, fw.version
+                "Downloading {name} {} in the background (automatic download)",
+                fw.version
             ));
             self.start_download(&fw);
         }
@@ -791,14 +975,12 @@ impl App {
             return;
         }
         let cancel = Arc::new(AtomicBool::new(false));
-        let model = match self.firmwares.get(&fw.identifier) {
-            Some(Load::Ready(info)) => info.name.clone(),
-            _ => fw.identifier.clone(),
-        };
+        let model = self.model_name(&fw.identifier).unwrap_or(&fw.identifier);
+        let label = format!("{model} - {} ({})", fw.version, fw.buildid);
         self.downloads.insert(
             fw.url.clone(),
             Download {
-                label: format!("{model} - {} ({})", fw.version, fw.buildid),
+                label,
                 progress: Progress::Downloading {
                     done: 0,
                     total: fw.filesize,
@@ -811,150 +993,70 @@ impl App {
         self.log(format!("Downloading {} ...", fw.file_name()));
         let fw = fw.clone();
         self.spawn(move |out| {
-            let mut last = Instant::now() - Duration::from_secs(1);
-            let res = firmware::download(&fw, &cancel, |p| {
-                // Throttle UI updates to ~10 per second.
-                if matches!(p, Progress::Verifying) || last.elapsed() > Duration::from_millis(100) {
-                    last = Instant::now();
-                    out.send(Msg::DlProgress(fw.url.clone(), p));
-                }
+            let mut last: Option<Instant> = None;
+            let mut file = None;
+            let ended = jobs::run(|| {
+                let path = firmware::download(&fw, &cancel, |p| {
+                    // Throttle UI updates to ~10 per second.
+                    if last.is_none_or(|t| t.elapsed() > Duration::from_millis(100)) {
+                        last = Some(Instant::now());
+                        out.send(Msg::DlProgress(fw.url.clone(), p));
+                    }
+                })?;
+                let done = path.display().to_string();
+                file = Some(path);
+                Ok(done)
             });
-            out.send(Msg::DlDone(
-                fw.url.clone(),
-                res.map_err(|e| format!("{e:#}")),
-            ));
+            out.send(Msg::DlDone(fw.url.clone(), ended, file));
         });
     }
 
-    fn start_job(
-        &mut self,
-        kind: JobKind,
-        title: &str,
-        work: impl FnOnce(&Out) -> Result<String, String> + Send + 'static,
-    ) {
-        self.job = Some(Job {
-            kind,
-            title: title.to_string(),
-            status: tr("Starting ...").into(),
-            percent: None,
-            started: Instant::now(),
-        });
-        self.notice = None;
-        self.log(format!("--- {title} ---"));
-        self.spawn(move |out| {
-            let res = work(&out);
-            out.send(Msg::JobDone(res));
-        });
-    }
-
-    fn start_flash(&mut self, req: FlashRequest) {
-        let FlashRequest {
-            device: dev,
-            source,
-            label,
-            erase,
-            others,
-        } = req;
-        let mut targets = vec![dev];
-        targets.extend(others.into_iter().filter(|(_, on)| *on).map(|(d, _)| d));
-        let title = if erase {
-            format!("Restore to {label}")
-        } else {
-            format!("Update to {label}")
-        };
-        self.flash_view = Some(FlashView {
-            label: label.clone(),
-            result: None,
-        });
-        let auto_retry = self.settings.auto_retry;
-        self.tab = Tab::Flash;
-        self.page = FlashPage::SmartFlash;
-        self.start_job(JobKind::Flash, &title, move |out| {
-            let ipsw = match source {
-                FlashSource::Local(p) => p,
-                FlashSource::Firmware(fw) => {
-                    out.send(Msg::JobStatus(format!(
-                        "Downloading {} ...",
-                        fw.file_name()
-                    )));
-                    let cancel = AtomicBool::new(false);
-                    let mut last = Instant::now() - Duration::from_secs(1);
-                    firmware::download(&fw, &cancel, |p| {
-                        if last.elapsed() > Duration::from_millis(250) {
-                            last = Instant::now();
-                            let line = match p {
-                                Progress::Downloading { done, total } if total > 0 => format!(
-                                    "Downloading firmware ... {:.1}%",
-                                    done as f64 * 100.0 / total as f64
-                                ),
-                                Progress::Downloading { .. } => {
-                                    tr("Downloading firmware ...").to_string()
-                                }
-                                Progress::Verifying => tr("Verifying firmware ...").to_string(),
-                            };
-                            // The progress bar reads the percentage from the status line.
-                            out.send(Msg::JobStatus(line));
-                        }
-                    })
-                    .map_err(|e| format!("{e:#}"))?
-                }
-            };
-            // Keep the computer awake until the restore is finished.
-            let _awake = device::KeepAwake::new();
-            preflight(&ipsw).map_err(|e| e.to_string())?;
-
-            let count = targets.len();
-            if count == 1 {
-                restore_device(targets.remove(0), &ipsw, erase, auto_retry, out, "")?;
-                return Ok(
-                    tr("Flashing completed successfully - the device will now reboot.").to_string(),
-                );
+    fn download_done(&mut self, url: &str, ended: Ended, file: Option<PathBuf>) {
+        let label = self
+            .downloads
+            .remove(url)
+            .map(|d| d.label)
+            .unwrap_or_default();
+        match &ended {
+            Ended::Done(path) => self.log(format!("Download complete: {path}")),
+            Ended::Stopped(_) => self.log(format!("Download stopped: {label}")),
+            Ended::Failed(e) => {
+                self.log(format!("Download failed: {label}: {e}"));
+                self.warn(trf("Download failed: {}", &[&e]));
+                // the next time the device is connected
+                self.prefetched.remove(url);
             }
-            let mut failed = Vec::new();
-            for (i, dev) in targets.into_iter().enumerate() {
-                let name = format!(
-                    "{} {}",
-                    dev.kind(),
-                    dev.serial.clone().unwrap_or_else(|| dev.ecid.clone())
-                );
-                let prefix = trf("Device {} of {} ({}): ", &[&(i + 1), &count, &name]);
-                out.send(Msg::Log(format!(
-                    "=== Device {} of {count}: {name} ===",
-                    i + 1
-                )));
-                if let Err(e) = restore_device(dev, &ipsw, erase, auto_retry, out, &prefix) {
-                    out.send(Msg::Log(format!("{name} failed: {e}")));
-                    failed.push(format!("{name}: {e}"));
-                }
-            }
-            if failed.is_empty() {
-                Ok(trf(
-                    "All {} devices were flashed successfully and will now reboot.",
-                    &[&count],
-                ))
-            } else {
-                Err(format!(
-                    "{} of {count} devices failed - {}",
-                    failed.len(),
-                    failed.join("; ")
-                ))
-            }
-        });
+        }
+        self.finished_downloads.insert(
+            0,
+            FinishedDownload {
+                label,
+                result: ended,
+                file,
+            },
+        );
+        self.finished_downloads.truncate(5);
+        self.refresh_local_files();
     }
 
     fn check_for_updates(&mut self, manual: bool) {
-        if updater::store_managed() {
+        if let Some(reason) = updater::blocked() {
+            if manual {
+                self.warn(reason);
+            }
             return;
         }
-        if matches!(
+        if !matches!(
             self.update,
-            Some(UpdateState::Checking | UpdateState::Downloading { .. })
+            None | Some(
+                UpdateState::UpToDate | UpdateState::Available(_) | UpdateState::Failed(..)
+            )
         ) {
             return;
         }
         self.update = Some(UpdateState::Checking);
         self.spawn(move |out| {
-            let res = updater::check().map_err(|e| format!("{e:#}"));
+            let res = answered(updater::check);
             out.send(Msg::UpdateChecked(res, manual));
         });
     }
@@ -969,18 +1071,38 @@ impl App {
             cancel: cancel.clone(),
         });
         self.spawn(move |out| {
-            let mut last = Instant::now() - Duration::from_secs(1);
-            let res = updater::download(&update, &cancel, |done, total| {
-                if last.elapsed() > Duration::from_millis(100) {
-                    last = Instant::now();
-                    out.send(Msg::UpdateProgress(done, total));
-                }
+            let mut last: Option<Instant> = None;
+            let res = answered(|| {
+                updater::download(&update, &cancel, |done, total| {
+                    if last.is_none_or(|t| t.elapsed() > Duration::from_millis(100)) {
+                        last = Some(Instant::now());
+                        out.send(Msg::UpdateProgress(done, total));
+                    }
+                })
             });
-            out.send(Msg::UpdateDownloaded(res.map_err(|e| format!("{e:#}"))));
+            out.send(Msg::UpdateDownloaded(res));
         });
     }
 
-    /// Fluent-style info bar shown below the header when an update is available.
+    /// Installs the downloaded update. It ends Obsidia on some systems, so
+    /// nothing may be running, and nothing can be started any more.
+    fn install_update(&mut self) {
+        if self.job.is_some() {
+            return;
+        }
+        match self.update.take() {
+            Some(UpdateState::Ready(update, path)) => {
+                self.log(format!("Installing {}", path.display()));
+                self.update = Some(UpdateState::Installing(update.clone()));
+                self.spawn(move |out| {
+                    let res = answered(|| updater::install(&path));
+                    out.send(Msg::UpdateInstalled(update, res));
+                });
+            }
+            other => self.update = other,
+        }
+    }
+
     /// Windows: shown while Apple's device service is missing or stopped.
     fn service_bar(&mut self, ui: &mut egui::Ui) {
         let missing = self.apple_service == Some(device::ServiceState::Missing);
@@ -1025,10 +1147,11 @@ impl App {
         }
         if recheck {
             self.check_apple_service();
-            self.last_scan = None;
+            self.rescan();
         }
     }
 
+    /// Fluent-style info bar shown below the header when an update is available.
     fn update_bar(&mut self, ui: &mut egui::Ui) {
         let mut action: Option<&str> = None;
         let busy = self.busy();
@@ -1043,10 +1166,9 @@ impl App {
                 Some(UpdateState::Available(update)) => {
                     ui.label(RichText::new("\u{e2ce}").color(ACCENT).size(16.0));
                     ui.label(RichText::new(tr("Update available")).strong());
-                    ui.label(format!(
+                    ui.label(trf(
                         "Obsidia {} is available (you have {}).",
-                        update.version,
-                        updater::CURRENT_VERSION
+                        &[&update.version, &updater::CURRENT_VERSION],
                     ));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
@@ -1106,16 +1228,56 @@ impl App {
                         }
                     });
                 }
+                Some(UpdateState::Ready(update, _)) => {
+                    ui.label(RichText::new("\u{e182}").color(GREEN).size(16.0));
+                    ui.label(trf(
+                        "Obsidia {} is ready to be installed.",
+                        &[&update.version],
+                    ));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let button = theme::accent_button(tr("Install update"), ACCENT, !busy);
+                        if ui
+                            .add_enabled(!busy, button)
+                            .on_disabled_hover_text(tr(
+                                "Wait until the current operation has finished",
+                            ))
+                            .clicked()
+                        {
+                            action = Some("install now");
+                        }
+                    });
+                }
+                Some(UpdateState::Installing(update)) => {
+                    ui.spinner();
+                    ui.label(trf("Installing Obsidia {} ...", &[&update.version]));
+                }
+                Some(UpdateState::Installed(update)) => {
+                    ui.label(RichText::new("\u{e182}").color(GREEN).size(16.0));
+                    ui.label(trf(
+                        "Obsidia {} is installed. Close Obsidia and start it again to use it.",
+                        &[&update.version],
+                    ));
+                }
                 Some(UpdateState::Failed(_, e)) => {
                     ui.label(RichText::new("\u{e4e0}").color(ORANGE));
-                    ui.label(RichText::new(format!("Update failed: {e}")).color(RED));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("\u{e4f6}").clicked() {
+                        if ui
+                            .button("\u{e4f6}")
+                            .on_hover_text(tr("Dismiss"))
+                            .clicked()
+                        {
                             action = Some("dismiss");
                         }
                         if ui.button(tr("Open release page")).clicked() {
                             action = Some("page");
                         }
+                        if ui.button(tr("Try again")).clicked() {
+                            action = Some("retry");
+                        }
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            let text = RichText::new(trf("Update failed: {}", &[e])).color(RED);
+                            ui.add(egui::Label::new(text).truncate()).on_hover_text(e);
+                        });
                     });
                 }
                 _ => {}
@@ -1125,6 +1287,13 @@ impl App {
         match action {
             Some("install") => {
                 if let Some(UpdateState::Available(update)) = &self.update {
+                    let update = update.clone();
+                    self.start_update(update);
+                }
+            }
+            Some("install now") => self.install_update(),
+            Some("retry") => {
+                if let Some(UpdateState::Failed(Some(update), _)) = &self.update {
                     let update = update.clone();
                     self.start_update(update);
                 }
@@ -1151,8 +1320,14 @@ impl App {
         !self.update_dismissed
             && matches!(
                 self.update,
-                Some(UpdateState::Available(_) | UpdateState::Downloading { .. })
-                    | Some(UpdateState::Failed(Some(_), _))
+                Some(
+                    UpdateState::Available(_)
+                        | UpdateState::Downloading { .. }
+                        | UpdateState::Ready(..)
+                        | UpdateState::Installing(_)
+                        | UpdateState::Installed(_)
+                        | UpdateState::Failed(Some(_), _)
+                )
             )
     }
 
@@ -1191,149 +1366,58 @@ impl App {
         self.show_release_notes = open;
     }
 
+    fn backup_dir(&self) -> PathBuf {
+        let custom = self.settings.backup_dir.clone();
+        custom.unwrap_or_else(device::default_backup_dir)
+    }
+
+    /// Opens a folder of Obsidia; says why if that is not possible.
+    fn open_folder(&mut self, dir: &Path) {
+        if let Err(e) = std::fs::create_dir_all(dir) {
+            let e = crate::download::write_error(e, &dir.join("file"));
+            self.warn(format!("{e:#}"));
+        } else if !system::open(dir) {
+            let text = trf("The folder can't be opened: {}", &[&dir.display()]);
+            self.warn(text);
+        }
+    }
+
+    fn open_firmware_folder(&mut self) {
+        match firmware::firmware_dir() {
+            Ok(dir) => self.open_folder(&dir),
+            Err(e) => self.warn(format!("{e:#}")),
+        }
+    }
+
+    fn save_settings(&mut self) {
+        if let Err(e) = self.settings.save() {
+            let text = trf("The settings could not be saved: {}", &[&format!("{e:#}")]);
+            self.log(text.as_str());
+            self.warn(text);
+        }
+    }
+
     fn start_backup(&mut self, dev: Device) {
-        self.start_job(JobKind::Other, tr("Backup"), move |out| {
-            let dir = device::default_backup_dir();
-            let cmd = device::backup_cmd(&dev, &dir).map_err(|e| format!("{e:#}"))?;
-            let _lock = device::exclusive();
-            let o = out.clone();
-            device::run_streaming(cmd, move |l| o.send(Msg::Log(l)))
-                .map_err(|e| format!("{e:#}"))?;
+        let dir = self.backup_dir();
+        self.start_job(JobKind::Harmless, tr("Backup"), move |cancel, report| {
+            report.status(trf("Backing up {} ...", &[&dev.label()]));
+            crate::backup::create(&dev, &dir, cancel, report)?;
             Ok(trf("Backup stored in {}", &[&dir.display()]))
         });
     }
 
     fn start_enter_recovery(&mut self, dev: Device) {
-        self.start_job(JobKind::Other, tr("Enter recovery"), move |_| {
-            device::enter_recovery(&dev).map_err(|e| format!("{e:#}"))?;
+        self.start_job(JobKind::Fixed, tr("Enter recovery"), move |_, _| {
+            device::enter_recovery(&dev)?;
             Ok(tr("Device is entering recovery mode.").into())
         });
     }
 
-    fn start_exit_recovery(&mut self) {
-        self.start_job(JobKind::Other, tr("Exit recovery"), |_| {
-            device::exit_recovery().map_err(|e| format!("{e:#}"))?;
+    fn start_exit_recovery(&mut self, dev: Device) {
+        self.start_job(JobKind::Fixed, tr("Exit recovery"), move |_, _| {
+            device::exit_recovery(&dev)?;
             Ok(tr("Reboot to normal mode requested.").into())
         });
-    }
-
-    /// Prepare the confirmation dialog for the current selection.
-    fn request_flash(&mut self) {
-        let Some(dev) = self.device().cloned() else {
-            return;
-        };
-        let req = match self.selection.clone() {
-            Some(Selection::Local(path)) => FlashRequest {
-                label: file_name(&path),
-                source: FlashSource::Local(path),
-                device: dev,
-                erase: self.erase,
-                others: Vec::new(),
-            },
-            Some(Selection::Firmware(url)) => {
-                let Some(fw) = self.find_firmware(&dev.product, &url) else {
-                    return;
-                };
-                FlashRequest {
-                    label: format!("{} ({})", fw.version, fw.buildid),
-                    source: FlashSource::Firmware(fw),
-                    device: dev,
-                    erase: self.erase,
-                    others: Vec::new(),
-                }
-            }
-            None => return,
-        };
-        let mut req = req;
-        req.others = self
-            .devices
-            .iter()
-            .filter(|d| d.key() != req.device.key() && self.fits(d, &req.source))
-            .map(|d| (d.clone(), false))
-            .collect();
-        for d in std::iter::once(&req.device).chain(req.others.iter().map(|(d, _)| d)) {
-            self.check_find_my(d);
-        }
-        self.pending_flash = Some(req);
-    }
-
-    /// Whether the firmware of `source` can be installed on `dev`.
-    fn fits(&self, dev: &Device, source: &FlashSource) -> bool {
-        match source {
-            FlashSource::Firmware(fw) => self.find_firmware(&dev.product, &fw.url).is_some(),
-            // "iPhone15,2,iPhone15,3_27.2.1_24B156_Restore.ipsw"
-            FlashSource::Local(path) => {
-                dev.product != "?"
-                    && file_name(path).split('_').next().is_some_and(|ids| {
-                        ids.split(',')
-                            .collect::<Vec<_>>()
-                            .chunks(2)
-                            .any(|c| c.join(",") == dev.product)
-                    })
-            }
-        }
-    }
-
-    /// Reads the "Find My" state in the background for the flash dialog.
-    /// Reads the "Find My" state again each time the flash dialog opens, as
-    /// it can be turned off while Obsidia is running.
-    fn check_find_my(&mut self, dev: &Device) {
-        if dev.mode != Mode::Normal {
-            return;
-        }
-        let key = dev.key().to_string();
-        self.find_my.insert(key.clone(), None);
-        let dev = dev.clone();
-        self.spawn(move |out| {
-            let (state, raw) = media::find_my_enabled(&dev);
-            out.send(Msg::Log(format!(
-                "Find My ({}): {}",
-                dev.serial.as_deref().unwrap_or(&dev.udid),
-                if raw.is_empty() { "no answer" } else { &raw }
-            )));
-            out.send(Msg::FindMy(key, state));
-        });
-    }
-
-    fn find_firmware(&self, product: &str, url: &str) -> Option<Firmware> {
-        match self.firmwares.get(product) {
-            Some(Load::Ready(info)) => info.firmwares.iter().find(|f| f.url == url).cloned(),
-            _ => None,
-        }
-    }
-
-    /// Why the Flash button is disabled, or `None` if flashing is possible.
-    fn flash_blocker(&self) -> Option<&'static str> {
-        if !self.missing_tools.is_empty() {
-            return Some(tr("Required tools are missing"));
-        }
-        if self.busy() {
-            return Some(tr("Another operation is running"));
-        }
-        let Some(dev) = self.device() else {
-            return Some(tr("Connect a device first"));
-        };
-        match &self.selection {
-            None => Some(tr("Select a firmware first")),
-            Some(Selection::Local(_)) => None,
-            Some(Selection::Firmware(url)) => match self.find_firmware(&dev.product, url) {
-                Some(fw) if fw.signed => None,
-                Some(_) => Some(tr("Apple no longer signs this version")),
-                None => Some(tr("Select a firmware for the connected device")),
-            },
-        }
-    }
-
-    fn import_local_firmware(&mut self) {
-        let picked = rfd::FileDialog::new()
-            .set_title(tr("Import local firmware"))
-            .add_filter("iOS / iPadOS firmware", &["ipsw"])
-            .pick_file();
-        if let Some(path) = picked {
-            self.log(format!("Selected local firmware: {}", path.display()));
-            self.selection = Some(Selection::Local(path));
-            self.page = FlashPage::SmartFlash;
-        }
     }
 
     fn header(&mut self, ui: &mut egui::Ui) {
@@ -1375,8 +1459,9 @@ impl App {
                     self.downloads
                         .values()
                         .fold((0u64, 0u64), |(d, t), dl| match dl.progress {
-                            Progress::Downloading { done, total } => (d + done, t + total),
-                            Progress::Verifying => (d, t),
+                            Progress::Downloading { done, total }
+                            | Progress::Reconnecting { done, total } => (d + done, t + total),
+                            Progress::Verifying { .. } => (d, t),
                         });
                 let dl = if active > 0 && total > 0 {
                     format!("\u{e20c} {:.0} %", done as f64 / total as f64 * 100.0)
@@ -1419,7 +1504,7 @@ impl App {
                 ui.label(RichText::new(tr("● Tools missing")).color(ORANGE).small());
             }
             ui.separator();
-            let n = self.devices.len();
+            let n = self.devices.list().len();
             ui.label(
                 RichText::new(match n {
                     0 => tr("No device").to_string(),
@@ -1428,33 +1513,41 @@ impl App {
                 })
                 .small(),
             );
-            if self.scanning {
-                ui.add(egui::Spinner::new().size(12.0).color(theme::TEXT_WEAK));
-            }
-            if let Some(job) = &self.job {
-                ui.separator();
-                ui.label(
-                    RichText::new(format!(
-                        "{} - {}s",
-                        job.title,
-                        job.started.elapsed().as_secs()
-                    ))
-                    .small(),
-                );
-            } else if let Some((msg, err)) = &self.notice {
-                ui.separator();
-                ui.label(
-                    RichText::new(msg)
-                        .small()
-                        .color(if *err { RED } else { GREEN }),
-                );
-            }
+            ui.separator();
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.button(tr("View log")).clicked() {
                     self.show_log = !self.show_log;
                 }
+                self.cancel_button(ui);
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    self.current_state(ui)
+                });
             });
         });
+    }
+
+    /// What is running, or how the last operation ended. Long texts are cut
+    /// off and shown completely below the mouse.
+    fn current_state(&mut self, ui: &mut egui::Ui) {
+        let line = |ui: &mut egui::Ui, text: &str, color: Color32| {
+            let label = egui::Label::new(RichText::new(text).small().color(color));
+            ui.add(label.truncate()).on_hover_text(text);
+        };
+        if let Some(job) = &self.job {
+            let time = format_duration(job.started.elapsed().as_secs());
+            let text = format!("{} · {time} · {}", job.title, job.status);
+            line(ui, &text, theme::TEXT);
+            return;
+        }
+        // what happened a while ago is less important than a problem now
+        let recent = |n: &&Notice| n.since.elapsed() < NOTICE_TIME;
+        if let Some(notice) = self.notice.as_ref().filter(recent) {
+            line(ui, &notice.text, if notice.error { RED } else { GREEN });
+        } else if let Some(problem) = self.device_problem() {
+            line(ui, problem, ORANGE);
+        } else if let Some(notice) = self.notice.as_ref().filter(|n| n.error) {
+            line(ui, &notice.text, RED);
+        }
     }
 
     /// Version and update state shown under the project card.
@@ -1464,9 +1557,14 @@ impl App {
             ui.add_space(4.0);
             ui.label(RichText::new(trf("Version {}", &[&updater::CURRENT_VERSION])).small());
             ui.label(RichText::new("·").small().weak());
-            if updater::store_managed() {
-                ui.label(RichText::new("Microsoft Store").small().weak())
-                    .on_hover_text(tr("Updates are installed by the Microsoft Store"));
+            if let Some(reason) = updater::blocked() {
+                let text = if updater::store_managed() {
+                    "Microsoft Store"
+                } else {
+                    tr("Updates managed by IT")
+                };
+                ui.label(RichText::new(text).small().weak())
+                    .on_hover_text(reason);
                 return;
             }
             match &self.update {
@@ -1480,8 +1578,18 @@ impl App {
                             .color(GREEN),
                     );
                 }
-                Some(UpdateState::Available(u))
-                | Some(UpdateState::Downloading { update: u, .. }) => {
+                Some(UpdateState::Installing(_)) => {
+                    ui.label(RichText::new(tr("Installing update ...")).small().weak());
+                }
+                Some(UpdateState::Installed(_)) => {
+                    let text = RichText::new(tr("Update installed, restart Obsidia"));
+                    ui.label(text.small().color(GREEN));
+                }
+                Some(
+                    UpdateState::Available(u)
+                    | UpdateState::Ready(u, _)
+                    | UpdateState::Downloading { update: u, .. },
+                ) => {
                     let text = RichText::new(trf("Update {} available", &[&u.version]))
                         .small()
                         .color(ACCENT);
@@ -1494,7 +1602,18 @@ impl App {
                         self.update_dismissed = false;
                     }
                 }
-                Some(UpdateState::Failed(..)) => {
+                Some(UpdateState::Failed(Some(_), e)) => {
+                    let text = RichText::new(tr("Update failed")).small().color(ORANGE);
+                    if ui
+                        .add(egui::Label::new(text).sense(egui::Sense::click()))
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text(e)
+                        .clicked()
+                    {
+                        self.update_dismissed = false;
+                    }
+                }
+                Some(UpdateState::Failed(None, _)) => {
                     if ui
                         .add(
                             egui::Label::new(
@@ -1511,11 +1630,7 @@ impl App {
                     }
                 }
                 None => {
-                    let text = if updater::auto_check_enabled() {
-                        tr("Check for updates")
-                    } else {
-                        tr("Updates managed by IT")
-                    };
+                    let text = tr("Check for updates");
                     if ui
                         .add(
                             egui::Label::new(RichText::new(text).small().weak())
@@ -1588,69 +1703,6 @@ impl App {
         ui.add_space((ui.available_height() - HEIGHT).max(0.0));
         project_card(ui);
         self.version_status(ui);
-    }
-
-    fn smart_flash_page(&mut self, ui: &mut egui::Ui) {
-        if self.flash_view.is_some() {
-            self.flash_progress_view(ui);
-            return;
-        }
-
-        page_title(
-            ui,
-            tr("Smart Flash"),
-            tr("Pick a firmware, choose your options on the right and press Flash."),
-        );
-        ui.horizontal_wrapped(|ui| {
-            if ui.button(tr("\u{e61e} Import Local Firmware")).clicked() {
-                self.import_local_firmware();
-            }
-            if ui.button(tr("\u{e256} Open Folder")).clicked() {
-                if let Ok(dir) = firmware::firmware_dir() {
-                    open_path(&dir);
-                }
-            }
-            if ui.button(tr("\u{e036} Refresh")).clicked() {
-                if let Some(p) = self.device_product() {
-                    self.firmwares.remove(&p);
-                }
-                self.last_scan = None;
-            }
-            ui.checkbox(&mut self.show_unsigned, tr("Show unsigned"));
-        });
-        ui.add_space(8.0);
-
-        if let Some(Selection::Local(path)) = self.selection.clone() {
-            theme::surface(ui, Surface::Card, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("\u{eb08}").color(ACCENT));
-                    ui.label(RichText::new(tr("Local firmware:")).weak());
-                    ui.label(RichText::new(file_name(&path)).strong());
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button(tr("\u{e4f6} Remove")).clicked() {
-                            self.selection = None;
-                        }
-                    });
-                });
-            });
-            ui.add_space(8.0);
-        }
-
-        let Some(product) = self.device_product() else {
-            empty_state(
-                ui,
-                "\u{e1e0}",
-                tr("No device connected"),
-                &trf(
-                    "Connect an iPhone or iPad via USB and {}.",
-                    &[&tr(device::no_device_hint())],
-                ),
-                self.scan_error.as_deref(),
-            );
-            return;
-        };
-        self.firmware_table(ui, &product, true);
     }
 
     fn firmware_download_page(&mut self, ui: &mut egui::Ui) {
@@ -1728,7 +1780,10 @@ impl App {
                             }
                         }
                         Some(Load::Failed(e)) => {
-                            ui.colored_label(RED, format!("Could not load models: {e}"));
+                            ui.colored_label(RED, trf("Could not load models: {}", &[e]));
+                            if ui.button(tr("Retry")).clicked() {
+                                self.catalog = None;
+                            }
                         }
                         _ => {
                             ui.spinner();
@@ -1764,19 +1819,27 @@ impl App {
         self.dfu = Some(DfuAssistant {
             family,
             state: DfuState::Ready,
+            before: Vec::new(),
         });
     }
 
     /// Advance the assistant's timeline and react to the detected device mode.
     fn dfu_tick(&mut self) {
-        let dfu_found = self.devices.iter().any(|d| d.mode == Mode::Dfu);
-        let recovery_found = self.devices.iter().any(|d| d.mode == Mode::Recovery);
-        let normal_found = self.devices.iter().any(|d| d.mode == Mode::Normal);
         let tools_ok = self.missing_tools.is_empty();
+        let problem = self.device_problem().map(String::from);
         let Some(dfu) = &mut self.dfu else { return };
+        // others that are connected as well don't matter
+        let found = |mode: Mode| {
+            let mut all = self.devices.list().iter().filter(|d| d.mode == mode);
+            let old = |d: &Device| dfu.before.iter().any(|b| b.is(d) && b.mode == d.mode);
+            all.find(|d| !old(d)).cloned()
+        };
+        let recovery_found = found(Mode::Recovery).is_some();
+        let normal_found = found(Mode::Normal).is_some();
 
-        if dfu.active() && dfu_found {
+        if let (true, Some(device)) = (dfu.active(), found(Mode::Dfu)) {
             dfu.state = DfuState::Success;
+            self.devices.select(&device);
             self.log("DFU assistant: device is in DFU mode");
             return;
         }
@@ -1807,6 +1870,8 @@ impl App {
                 } else if normal_found {
                     tr("The device restarted normally (Apple logo). Start again and keep holding the \
                      second button until the timer ends.")
+                } else if let Some(problem) = &problem {
+                    problem.as_str()
                 } else if tools_ok {
                     tr("No device detected. If the screen is black, the device may be in DFU mode but \
                      not visible: check the cable and, on Windows, that Apple's drivers (Apple \
@@ -1999,7 +2064,12 @@ impl App {
                     dfu.state = DfuState::Success;
                 } else {
                     dfu.state = DfuState::Countdown(Instant::now());
-                    self.last_scan = None;
+                    let others = self.devices.list().iter();
+                    dfu.before = others
+                        .filter(|d| !self.devices.is_current(d))
+                        .cloned()
+                        .collect();
+                    self.rescan();
                 }
             }
             Some("flash") => {
@@ -2120,11 +2190,13 @@ impl App {
         if !self.show_downloads {
             return;
         }
-        let mut open = true;
+        let mut stay = true;
+        let mut open = None;
+        let mut open_firmware = false;
         let mut cancel = None;
         let mut clear = false;
         egui::Window::new(tr("Downloads"))
-            .open(&mut open)
+            .open(&mut stay)
             .collapsible(false)
             .resizable(false)
             .default_width(420.0)
@@ -2141,11 +2213,10 @@ impl App {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(&dl.label).strong());
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if matches!(dl.progress, Progress::Downloading { .. })
-                                && ui
-                                    .small_button("\u{e4f6}")
-                                    .on_hover_text(tr("Cancel (can be resumed)"))
-                                    .clicked()
+                            if ui
+                                .small_button("\u{e4f6}")
+                                .on_hover_text(tr("Cancel (can be resumed)"))
+                                .clicked()
                             {
                                 cancel = Some(url.clone());
                             }
@@ -2185,10 +2256,19 @@ impl App {
                                 );
                             });
                         }
-                        Progress::Verifying => {
+                        Progress::Reconnecting { .. } => {
                             ui.horizontal(|ui| {
                                 ui.spinner();
-                                ui.label(RichText::new(tr("Verifying ...")).small().weak());
+                                let text = RichText::new(restore::progress_text(&dl.progress));
+                                ui.label(text.small().color(ORANGE));
+                            });
+                        }
+                        Progress::Verifying { .. } => {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                let percent = dl.progress.percent().unwrap_or(0.0);
+                                let text = format!("{} {percent:.0} %", tr("Verifying ..."));
+                                ui.label(RichText::new(text).small().weak());
                             });
                         }
                     }
@@ -2206,41 +2286,55 @@ impl App {
                         });
                     });
                     for f in &self.finished_downloads {
-                        ui.horizontal(|ui| match &f.result {
-                            Ok(path) => {
-                                ui.label(RichText::new("\u{e182}").color(GREEN));
-                                ui.label(&f.label);
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if ui
-                                            .small_button("\u{e256}")
-                                            .on_hover_text(tr("Show in folder"))
-                                            .clicked()
-                                        {
-                                            if let Some(dir) = path.parent() {
-                                                open_path(dir);
-                                            }
-                                        }
-                                    },
-                                );
-                            }
-                            Err(e) => {
-                                ui.label(RichText::new("\u{e4f6}").color(RED));
-                                ui.label(&f.label).on_hover_text(e);
-                            }
+                        let (icon, color) = match &f.result {
+                            Ended::Done(_) => ("\u{e182}", GREEN),
+                            Ended::Stopped(_) => ("\u{e46c}", theme::TEXT_WEAK),
+                            Ended::Failed(_) => ("\u{e4e0}", RED),
+                        };
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(icon).color(color));
+                            ui.label(&f.label);
+                            let Some(dir) = f.file.as_deref().and_then(Path::parent) else {
+                                return;
+                            };
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui
+                                        .small_button("\u{e256}")
+                                        .on_hover_text(tr("Show in folder"))
+                                        .clicked()
+                                    {
+                                        open = Some(dir.to_path_buf());
+                                    }
+                                },
+                            );
                         });
+                        match &f.result {
+                            Ended::Done(_) => {}
+                            Ended::Stopped(_) => {
+                                let text = tr("Stopped. It continues where it left off.");
+                                ui.label(RichText::new(text).small().weak());
+                            }
+                            Ended::Failed(e) => {
+                                ui.label(RichText::new(e).small().color(RED));
+                            }
+                        }
                     }
                 }
                 ui.add_space(8.0);
                 if ui.button(tr("\u{e256}  Open firmware folder")).clicked() {
-                    if let Ok(dir) = firmware::firmware_dir() {
-                        open_path(&dir);
-                    }
+                    open_firmware = true;
                 }
             });
-        if !open {
+        if !stay {
             self.show_downloads = false;
+        }
+        if let Some(dir) = open {
+            self.open_folder(&dir);
+        }
+        if open_firmware {
+            self.open_firmware_folder();
         }
         if clear {
             self.finished_downloads.clear();
@@ -2273,8 +2367,9 @@ impl App {
                     ui.add_space(6.0);
                     ui.label(
                         RichText::new(format!(
-                            "{}  Free and open-source software",
-                            icons::SEAL_CHECK
+                            "{}  {}",
+                            icons::SEAL_CHECK,
+                            tr("Free and open-source software")
                         ))
                         .color(GREEN),
                     );
@@ -2348,89 +2443,58 @@ impl App {
             status: None,
             remove_store: true,
         });
-        self.spawn(|out| out.send(Msg::DriverStatus(drivers::status())));
+        self.spawn(|out| {
+            let status = answered(|| Ok(drivers::status())).unwrap_or_default();
+            out.send(Msg::DriverStatus(status));
+        });
         self.check_apple_service();
     }
 
     fn check_apple_service(&mut self) {
         if cfg!(windows) {
-            self.spawn(|out| out.send(Msg::AppleService(device::apple_service_state())));
+            self.spawn(|out| {
+                let state = answered(|| Ok(device::apple_service_state())).unwrap_or(None);
+                out.send(Msg::AppleService(state));
+            });
         }
     }
 
     /// Store version: download Apple's installer and show the driver
     /// package, the user installs it.
     fn start_driver_download(&mut self) {
-        self.start_job(JobKind::Other, tr("Download Apple drivers"), move |out| {
-            let fail = |e: anyhow::Error| format!("{e:#}");
-            out.send(Msg::JobStatus(
-                tr("Downloading the iTunes installer from apple.com ...").into(),
-            ));
-            let installer = drivers::download_installer(|done, _| {
-                out.send(Msg::JobStatus(trf(
-                    "Downloading the iTunes installer ... {}",
-                    &[&HumanBytes(done)],
-                )));
-            })
-            .map_err(fail)?;
-            out.send(Msg::JobStatus(
-                tr("Unpacking the driver package ...").into(),
-            ));
-            let msi = drivers::extract_driver(&installer).map_err(fail)?;
-            let file = drivers::stage_for_manual_install(&msi).map_err(fail)?;
-            out.send(Msg::Log(format!(
-                "Driver package ready: {}",
-                file.display()
-            )));
+        let title = tr("Download Apple drivers");
+        self.start_job(JobKind::Harmless, title, |cancel, report| {
+            let msi = fetch_driver(cancel, report)?;
+            let file = drivers::stage_for_manual_install(&msi)?;
+            report.log(format!("Driver package ready: {}", file.display()));
             drivers::reveal(&file);
             Ok(trf(
                 "Run {} in the folder that just opened, then restart Obsidia.",
-                &[&file.file_name().unwrap_or_default().to_string_lossy()],
+                &[&file_name(&file)],
             ))
         });
     }
 
     fn start_driver_install(&mut self, remove_store: bool) {
-        self.start_job(JobKind::Other, tr("Install Apple drivers"), move |out| {
-            let fail = |e: anyhow::Error| format!("{e:#}");
+        let out = self.out.clone();
+        let title = tr("Install Apple drivers");
+        self.start_job(JobKind::Harmless, title, move |cancel, report| {
+            // first everything that can fail without changing the computer
+            let msi = fetch_driver(cancel, report)?;
             if remove_store {
-                out.send(Msg::JobStatus(
-                    tr("Removing the Apple Devices app ...").into(),
-                ));
-                out.send(Msg::Log(
-                    "Removing Store packages AppleInc.AppleDevices / AppleInc.iTunes".into(),
-                ));
-                drivers::remove_store_apps().map_err(fail)?;
+                report.status(tr("Removing the Apple Devices app ..."));
+                drivers::remove_store_apps()?;
             }
-            out.send(Msg::JobStatus(
-                tr("Downloading the iTunes installer from apple.com ...").into(),
-            ));
-            let mut last = 0u64;
-            let installer = drivers::download_installer(|done, total| {
-                let pct = (done * 100).checked_div(total).unwrap_or(0);
-                if pct != last {
-                    last = pct;
-                    out.send(Msg::JobStatus(format!(
-                        "Downloading the iTunes installer ... {pct}% ({})",
-                        HumanBytes(done)
-                    )));
-                }
-            })
-            .map_err(fail)?;
-            out.send(Msg::Log(format!(
-                "Installer verified: {}",
-                installer.display()
-            )));
-            out.send(Msg::JobStatus(
-                tr("Unpacking the driver package ...").into(),
-            ));
-            let msi = drivers::extract_driver(&installer).map_err(fail)?;
-            out.send(Msg::Log(format!("Driver package: {}", msi.display())));
-            out.send(Msg::JobStatus(
-                tr("Installing drivers - confirm the Windows prompt ...").into(),
-            ));
-            drivers::install_msi(&msi).map_err(fail)?;
+            report.status(tr("Installing drivers - confirm the Windows prompt ..."));
+            let result = drivers::install_msi(&msi);
             out.send(Msg::DriverStatus(drivers::status()));
+            if let (Err(e), true) = (&result, remove_store) {
+                anyhow::bail!(
+                    "{e:#} {}",
+                    tr("The Apple Devices app was already removed. Without it and without the drivers no device is recognised, so try again or install the app from the Microsoft Store.")
+                );
+            }
+            result?;
             Ok(tr(
                 "Apple drivers installed. Unplug the device and connect it again before flashing.",
             )
@@ -2439,12 +2503,12 @@ impl App {
     }
 
     fn drivers_window(&mut self, ctx: &egui::Context) {
+        let busy = self.busy();
         let Some(panel) = &mut self.drivers else {
             return;
         };
         let mut open = true;
         let mut install = None;
-        let busy = self.job.is_some();
         let service = self.apple_service;
         egui::Window::new(tr("Apple Drivers"))
             .open(&mut open)
@@ -2557,6 +2621,8 @@ impl App {
     fn settings_window(&mut self, ctx: &egui::Context) {
         let mut open = self.show_settings;
         let mut changed = false;
+        let mut problem = None;
+        let mut folder = None;
         egui::Window::new(tr("Settings"))
             .open(&mut open)
             .vscroll(true)
@@ -2615,38 +2681,37 @@ impl App {
                 ui.add_space(10.0);
 
                 ui.label(RichText::new(tr("Firmware folder")).strong());
-                let current = firmware::firmware_dir()
-                    .unwrap_or_else(|_| firmware::default_firmware_dir());
-                ui.label(RichText::new(current.display().to_string()).small());
-                if firmware::is_cloud_synced(&current) {
-                    ui.label(
-                        RichText::new(
-                            tr("\u{e4e0} This folder is synced with OneDrive. Firmware files are several GB and syncing \
-                             can lock files during a restore - a local folder is recommended."),
-                        )
-                        .color(ORANGE)
-                        .small(),
-                    );
+                match folder_setting(
+                    ui,
+                    tr("Choose firmware folder"),
+                    &mut self.settings.firmware_dir,
+                    firmware::default_firmware_dir,
+                    tr("\u{e4e0} This folder is synced with OneDrive. Firmware files are several GB and syncing \
+                        can lock files during a restore - a local folder is recommended."),
+                ) {
+                    Some(FolderAction::Changed) => changed = true,
+                    Some(FolderAction::Refused(e)) => problem = Some(e),
+                    Some(FolderAction::Open(dir)) => folder = Some(dir),
+                    None => {}
                 }
-                ui.horizontal(|ui| {
-                    if ui.button(tr("Change ...")).clicked() {
-                        if let Some(dir) = rfd::FileDialog::new()
-                            .set_title(tr("Choose firmware folder"))
-                            .set_directory(&current)
-                            .pick_folder()
-                        {
-                            self.settings.firmware_dir = Some(dir);
-                            changed = true;
-                        }
-                    }
-                    if self.settings.firmware_dir.is_some() && ui.button(tr("Reset to default")).clicked() {
-                        self.settings.firmware_dir = None;
+                ui.add_space(10.0);
+                ui.label(RichText::new(tr("Backup folder")).strong());
+                match folder_setting(
+                    ui,
+                    tr("Choose backup folder"),
+                    &mut self.settings.backup_dir,
+                    device::default_backup_dir,
+                    tr("\u{e4e0} This folder is synced with OneDrive, so all data in the backups ends up in the cloud. \
+                        Choose a local folder if you don't want that."),
+                ) {
+                    Some(FolderAction::Changed) => {
                         changed = true;
+                        self.backups = None;
                     }
-                    if ui.button(tr("Open")).clicked() {
-                        open_path(&current);
-                    }
-                });
+                    Some(FolderAction::Refused(e)) => problem = Some(e),
+                    Some(FolderAction::Open(dir)) => folder = Some(dir),
+                    None => {}
+                }
                 ui.label(
                     RichText::new(tr("Existing files are not moved; copy them over if you want to keep them."))
                         .weak()
@@ -2655,12 +2720,8 @@ impl App {
                 ui.add_space(10.0);
 
                 ui.label(RichText::new(tr("Updates")).strong());
-                if updater::store_managed() {
-                    ui.label(
-                        RichText::new(tr("Obsidia is installed from the Microsoft Store, which keeps it up to date."))
-                            .weak()
-                            .small(),
-                    );
+                if let Some(reason) = updater::blocked() {
+                    ui.label(RichText::new(reason).weak().small());
                 } else {
                 changed |= ui
                     .checkbox(&mut self.settings.check_updates, tr("Check for updates on start-up"))
@@ -2676,7 +2737,7 @@ impl App {
                 }
                 if !updater::auto_check_enabled() {
                     ui.label(
-                        RichText::new(tr("Disabled by your administrator (policy or OBSIDIA_NO_UPDATE_CHECK)."))
+                        RichText::new(tr("The check on start-up is turned off (OBSIDIA_NO_UPDATE_CHECK)."))
                             .color(ORANGE)
                             .small(),
                     );
@@ -2688,28 +2749,27 @@ impl App {
                 }
                 ui.add_space(10.0);
 
-                ui.label(RichText::new(tr("Folders")).strong());
-                let base = firmware::data_dir();
-                egui::Grid::new("folders").num_columns(3).spacing([10.0, 6.0]).show(ui, |ui| {
-                    for (label, dir) in [
-                        (tr("Backups"), base.join(tr("Backups"))),
-                        (tr("Logs"), base.join(tr("Logs"))),
-                    ] {
-                        ui.label(RichText::new(label).weak());
-                        ui.label(RichText::new(dir.display().to_string()).small());
-                        if ui.button(tr("Open")).clicked() {
-                            let _ = std::fs::create_dir_all(&dir);
-                            open_path(&dir);
-                        }
-                        ui.end_row();
+                ui.label(RichText::new(tr("Logs")).strong());
+                let dir = firmware::data_dir().join("Logs");
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(dir.display().to_string()).small());
+                    if ui.button(tr("Open")).clicked() {
+                        folder = Some(dir);
                     }
                 });
             });
         self.show_settings = open;
         if changed {
             firmware::set_firmware_dir(self.settings.firmware_dir.clone());
-            self.settings.save();
+            self.save_settings();
             self.refresh_local_files();
+            self.prefetch();
+        }
+        if let Some(e) = problem {
+            self.failure = Some((tr("Change folder").into(), e));
+        }
+        if let Some(dir) = folder {
+            self.open_folder(&dir);
         }
     }
 
@@ -2724,9 +2784,7 @@ impl App {
                 self.import_local_firmware();
             }
             if ui.button(tr("\u{e256} Open Folder")).clicked() {
-                if let Ok(dir) = firmware::firmware_dir() {
-                    open_path(&dir);
-                }
+                self.open_firmware_folder();
             }
             if ui.button(tr("\u{e036} Refresh")).clicked() {
                 self.refresh_local_files();
@@ -2743,8 +2801,7 @@ impl App {
                 )
                 .clicked()
             {
-                let n = self.remove_expired(tr("Cleanup"));
-                self.notice = Some((trf("Removed {} expired firmware file(s).", &[&n]), false));
+                self.remove_expired();
             }
             if ui
                 .checkbox(&mut self.settings.auto_clean, tr("Auto-clean"))
@@ -2753,7 +2810,7 @@ impl App {
                 ))
                 .changed()
             {
-                self.settings.save();
+                self.save_settings();
                 self.clean_pending = true;
             }
         });
@@ -2764,9 +2821,9 @@ impl App {
                 ui,
                 "\u{e256}",
                 tr("No firmware downloaded yet"),
-                &format!(
+                &trf(
                     "Downloaded firmware is stored in {}.",
-                    firmware::data_dir().join(tr("Firmware")).display()
+                    &[&firmware_folder(&self.settings).display()],
                 ),
                 None,
             );
@@ -2774,6 +2831,7 @@ impl App {
         }
 
         let files = self.local_files.clone();
+        let busy = self.busy();
         let mut delete = None;
         let mut select = None;
         TableBuilder::new(ui)
@@ -2823,18 +2881,33 @@ impl App {
                                 ui.label(RichText::new(tr("? Unknown")).weak())
                                     .on_hover_text(tr("Signing status could not be determined"));
                             }
+                            LocalStatus::Damaged => {
+                                pill(ui, tr("\u{e18a} Damaged"), RED).on_hover_text(tr(
+                                    "The file is incomplete or damaged. Delete it and download it again.",
+                                ));
+                            }
                         });
                         row.col(|ui| {
-                            let usable = status != LocalStatus::Expired;
+                            let usable =
+                                !matches!(status, LocalStatus::Expired | LocalStatus::Damaged);
+                            let reason = if status == LocalStatus::Damaged {
+                                tr("The file is incomplete or damaged. Delete it and download it again.")
+                            } else {
+                                tr("Apple no longer signs this firmware")
+                            };
                             if ui
                                 .add_enabled(usable, egui::Button::new(tr("Use for flashing")))
-                                .on_disabled_hover_text(tr("Apple no longer signs this firmware"))
+                                .on_disabled_hover_text(reason)
                                 .clicked()
                             {
                                 select = Some(file.path.clone());
                             }
-                            if ui.button(tr("\u{e4a6} Delete")).clicked() {
-                                delete = Some(file.path.clone());
+                            if ui
+                                .add_enabled(!busy, egui::Button::new(tr("\u{e4a6} Delete")))
+                                .on_disabled_hover_text(tr("Another operation is running"))
+                                .clicked()
+                            {
+                                delete = Some(file.clone());
                             }
                         });
                     });
@@ -2842,25 +2915,53 @@ impl App {
             });
 
         if let Some(p) = select {
-            self.selection = Some(Selection::Local(p));
-            self.page = FlashPage::SmartFlash;
+            self.select_local(p);
         }
-        if let Some(p) = delete {
-            match firmware::delete_local(&p) {
-                Ok(()) => self.log(format!("Deleted {}", p.display())),
-                Err(e) => self.log(format!("Could not delete {}: {e}", p.display())),
-            }
-            if self.selection == Some(Selection::Local(p)) {
+        if delete.is_some() {
+            self.confirm_delete_firmware = delete;
+        }
+    }
+
+    fn delete_firmware_dialog(&mut self, ctx: &egui::Context) {
+        let Some(file) = &self.confirm_delete_firmware else {
+            return;
+        };
+        let mut confirm = None;
+        dialog(ctx, "firmware_delete", 420.0, |ui| {
+            ui.heading(tr("Delete firmware?"));
+            ui.add_space(8.0);
+            ui.label(trf(
+                "{} ({}) is removed from this computer. It can be downloaded again as long as Apple offers it.",
+                &[&file.file_name(), &HumanBytes(file.size)],
+            ));
+            ui.add_space(14.0);
+            ui.horizontal(|ui| {
+                if ui.button(tr("Cancel")).clicked() {
+                    confirm = Some(false);
+                }
+                if ui
+                    .add(theme::accent_button(tr("Delete"), DANGER, true))
+                    .clicked()
+                {
+                    confirm = Some(true);
+                }
+            });
+        });
+        if confirm.is_none() {
+            return;
+        }
+        if let (Some(true), Some(file)) = (confirm, self.confirm_delete_firmware.take()) {
+            if self.selection == Some(Selection::Local(file.path.clone())) {
                 self.selection = None;
             }
-            self.refresh_local_files();
+            self.delete_firmware(vec![file.path]);
         }
     }
 
     /// Firmware list for `product`. With `selectable`, rows can be picked for flashing.
     fn firmware_table(&mut self, ui: &mut egui::Ui, product: &str, selectable: bool) {
         self.ensure_firmwares(product);
-        let firmwares: Vec<Firmware> = match self.firmwares.get(product) {
+        let firmwares: Vec<Firmware> = match self.firmwares.get(product).map(|l| &l.state) {
             Some(Load::Ready(info)) => info
                 .firmwares
                 .iter()
@@ -2869,7 +2970,7 @@ impl App {
                 .collect(),
             Some(Load::Failed(e)) => {
                 let e = e.clone();
-                ui.colored_label(RED, format!("Could not load firmware list: {e}"));
+                ui.colored_label(RED, trf("Could not load firmware list: {}", &[&e]));
                 if ui.button(tr("Retry")).clicked() {
                     self.firmwares.remove(product);
                 }
@@ -2890,6 +2991,13 @@ impl App {
             return;
         }
 
+        // The selected one is for a different model.
+        if let (true, Some(Selection::Firmware(url))) = (selectable, &self.selection) {
+            let known = self.info(product);
+            if !known.is_some_and(|i| i.firmwares.iter().any(|f| f.url == *url)) {
+                self.selection = None;
+            }
+        }
         // Pre-select the newest signed firmware for the connected device.
         if selectable && self.selection.is_none() {
             if let Some(fw) = firmwares.iter().find(|f| f.signed) {
@@ -2905,6 +3013,13 @@ impl App {
             .iter()
             .find(|f| f.signed)
             .map(|f| f.buildid.clone());
+        // looking on the disk every time would be too slow
+        let downloaded: HashSet<String> = self
+            .local_files
+            .iter()
+            .filter(|f| !f.damaged)
+            .map(|f| f.file_name())
+            .collect();
         let mut download = None;
         let mut cancel = None;
         let mut clicked = None;
@@ -3002,12 +3117,9 @@ impl App {
                         row.col(|ui| {
                             if let Some(dl) = self.downloads.get(&fw.url) {
                                 match dl.progress {
-                                    Progress::Downloading { done, total } => {
-                                        let frac = if total > 0 {
-                                            done as f32 / total as f32
-                                        } else {
-                                            0.0
-                                        };
+                                    Progress::Downloading { .. }
+                                    | Progress::Reconnecting { .. } => {
+                                        let frac = dl.progress.percent().unwrap_or(0.0) / 100.0;
                                         ui.add(
                                             egui::ProgressBar::new(frac)
                                                 .desired_width(96.0)
@@ -3022,12 +3134,12 @@ impl App {
                                             cancel = Some(fw.url.clone());
                                         }
                                     }
-                                    Progress::Verifying => {
+                                    Progress::Verifying { .. } => {
                                         ui.spinner();
                                         ui.label(tr("Verifying ..."));
                                     }
                                 }
-                            } else if fw.is_cached() {
+                            } else if downloaded.contains(&fw.file_name()) {
                                 ui.label(RichText::new(tr("\u{e182} Downloaded")).color(GREEN));
                             } else if ui.button(tr("\u{e20c} Download")).clicked() {
                                 download = Some(fw.clone());
@@ -3055,261 +3167,6 @@ impl App {
         }
     }
 
-    fn flash_progress_view(&mut self, ui: &mut egui::Ui) {
-        let Some(view) = &self.flash_view else { return };
-        let label = view.label.clone();
-        let result = view.result.clone();
-        let mut close = false;
-
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-            if ui.button(tr("View log")).clicked() {
-                self.show_log = true;
-            }
-        });
-
-        ui.vertical_centered(|ui| {
-            let avail = ui.available_height();
-            ui.add_space((avail * 0.12).max(10.0));
-
-            // Hero image: the Obsidia crystal, with a status badge.
-            let size = 170.0;
-            let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
-            if let Some(logo) = &self.logo {
-                egui::Image::new(logo).paint_at(ui, rect);
-            }
-            let badge = rect.right_bottom() - egui::vec2(18.0, 18.0);
-            match &result {
-                Some(Ok(_)) => {
-                    ui.painter().circle_filled(badge, 22.0, GREEN);
-                    ui.painter().text(
-                        badge,
-                        egui::Align2::CENTER_CENTER,
-                        "\u{e182}",
-                        egui::FontId::proportional(24.0),
-                        Color32::WHITE,
-                    );
-                }
-                Some(Err(_)) => {
-                    ui.painter().circle_filled(badge, 22.0, DANGER);
-                    ui.painter().text(
-                        badge,
-                        egui::Align2::CENTER_CENTER,
-                        "\u{e4f6}",
-                        egui::FontId::proportional(22.0),
-                        Color32::WHITE,
-                    );
-                }
-                None => {}
-            }
-
-            ui.add_space(28.0);
-            let width = (ui.available_width() * 0.7).min(640.0);
-            match (&result, &self.job) {
-                (None, Some(job)) => {
-                    let pct = job.percent.or_else(|| parse_percent(&job.status));
-                    let bar = match pct {
-                        Some(p) => egui::ProgressBar::new(p / 100.0),
-                        None => egui::ProgressBar::new(0.0).animate(true),
-                    };
-                    ui.add(bar.desired_width(width).desired_height(8.0).fill(ACCENT));
-                    ui.add_space(14.0);
-                    ui.label(
-                        RichText::new(trf("Flashing {}", &[&label]))
-                            .size(17.0)
-                            .strong(),
-                    );
-                    ui.add_space(4.0);
-                    ui.label(RichText::new(&job.status).weak());
-                    ui.add_space(10.0);
-                    ui.label(
-                        RichText::new(tr("Do not disconnect the device."))
-                            .color(ORANGE)
-                            .small(),
-                    );
-                }
-                (Some(Ok(msg)), _) => {
-                    ui.add(
-                        egui::ProgressBar::new(1.0)
-                            .desired_width(width)
-                            .desired_height(8.0)
-                            .fill(GREEN),
-                    );
-                    ui.add_space(14.0);
-                    ui.label(theme::title(tr("Congratulations!"), 18.0));
-                    ui.label(RichText::new(msg).weak());
-                    ui.add_space(14.0);
-                    if ui
-                        .add(
-                            theme::accent_button(tr("Done"), ACCENT, true)
-                                .min_size(egui::vec2(160.0, 34.0)),
-                        )
-                        .clicked()
-                    {
-                        close = true;
-                    }
-                }
-                (Some(Err(e)), _) => {
-                    ui.add(
-                        egui::ProgressBar::new(1.0)
-                            .desired_width(width)
-                            .desired_height(8.0)
-                            .fill(DANGER),
-                    );
-                    ui.add_space(14.0);
-                    ui.label(theme::title(tr("Flashing failed"), 18.0).color(RED));
-                    ui.label(RichText::new(e).weak());
-                    ui.add_space(14.0);
-                    if ui
-                        .add(
-                            theme::accent_button(tr("Back"), ACCENT, true)
-                                .min_size(egui::vec2(160.0, 34.0)),
-                        )
-                        .clicked()
-                    {
-                        close = true;
-                    }
-                    ui.add_space(6.0);
-                    if ui.button(tr("Enter DFU mode (assistant)")).clicked() {
-                        close = true;
-                        self.open_dfu_assistant(None);
-                    }
-                }
-                (None, None) => close = true,
-            }
-        });
-
-        if close {
-            self.flash_view = None;
-        }
-    }
-
-    /// Right-hand device panel with options and the Flash button.
-    fn device_side_panel(&mut self, ui: &mut egui::Ui) {
-        let Some(dev) = self.device().cloned() else {
-            ui.vertical_centered(|ui| {
-                ui.add_space(30.0);
-                device_picture(ui, "iPhone", 132.0, false);
-                ui.add_space(14.0);
-                ui.label(theme::title(tr("No device"), 16.0));
-                ui.label(RichText::new(tr("Connect via USB")).weak());
-            });
-            return;
-        };
-        if dev.product != "?" {
-            self.ensure_firmwares(&dev.product);
-        }
-        let model = self
-            .model_name(&dev.product)
-            .unwrap_or(dev.kind())
-            .to_string();
-
-        // The Flash button stays visible; everything above it scrolls when the
-        // window is too low.
-        const FOOTER: f32 = 68.0;
-        let height = (ui.available_height() - FOOTER).max(80.0);
-        egui::ScrollArea::vertical()
-            .max_height(height)
-            .auto_shrink([false, false])
-            .show(ui, |ui| self.device_side_details(ui, &dev, &model));
-
-        // Flash button pinned to the bottom of the panel.
-        ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
-            let blocker = self.flash_blocker();
-            let label = if self.busy() {
-                tr("Flashing ...")
-            } else {
-                tr("\u{e2de}  Flash")
-            };
-            let btn = theme::accent_button(label, ACCENT, blocker.is_none())
-                .min_size(egui::vec2(ui.available_width(), 42.0));
-            let resp = ui.add_enabled(blocker.is_none(), btn);
-            let resp = match blocker {
-                Some(reason) => resp.on_disabled_hover_text(reason),
-                None => resp,
-            };
-            if resp.clicked() {
-                self.request_flash();
-            }
-            if let Some(reason) = blocker {
-                ui.label(RichText::new(reason).small().weak());
-            }
-        });
-    }
-
-    /// Picture, key facts and restore options of the selected device.
-    fn device_side_details(&mut self, ui: &mut egui::Ui, dev: &Device, model: &str) {
-        // In a low window the restore options matter more than the picture.
-        let compact = ui.available_height() < 500.0;
-        if !compact {
-            ui.vertical_centered(|ui| {
-                device_picture(ui, dev.kind(), 132.0, dev.mode == Mode::Normal);
-            });
-            ui.add_space(10.0);
-        }
-
-        if self.devices.len() > 1 {
-            let devs = self.devices.clone();
-            egui::ComboBox::from_id_salt("device_select")
-                .selected_text(model)
-                .width(ui.available_width())
-                .show_ui(ui, |ui| {
-                    for d in &devs {
-                        let sel = self.selected_device.as_deref() == Some(d.key());
-                        if ui
-                            .selectable_label(sel, format!("{} [{}] {}", d.kind(), d.mode, d.name))
-                            .clicked()
-                        {
-                            self.selected_device = Some(d.key().to_string());
-                            self.selection = None;
-                        }
-                    }
-                });
-        } else {
-            ui.vertical_centered(|ui| ui.label(theme::title(model, 18.0)));
-        }
-        if dev.name != model && dev.name != "-" {
-            ui.vertical_centered(|ui| ui.label(RichText::new(&dev.name).weak()));
-        }
-        ui.add_space(8.0);
-
-        let mut rows = Vec::new();
-        if let Some(s) = &dev.serial {
-            rows.push((tr("Serial number"), s.clone()));
-        }
-        if let Some(v) = &dev.version {
-            rows.push((os_name(dev), v.clone()));
-        }
-        rows.push((tr("Mode"), trf("{} Mode", &[&dev.mode])));
-        if let Some(c) = dev.capacity.filter(|_| !compact) {
-            rows.push((tr("Capacity"), HumanBytes(c).to_string()));
-        }
-        if let Some(b) = dev.battery {
-            rows.push((tr("Battery"), format!("{b} %")));
-        }
-        info_rows(ui, &rows);
-
-        ui.add_space(12.0);
-        section_label(ui, tr("Keep data or not"));
-        ui.add_enabled_ui(!self.busy(), |ui| {
-            if option_card(
-                ui,
-                !self.erase,
-                tr("Keep data (update)"),
-                tr("Apps and data are kept. Not possible for downgrades."),
-            ) {
-                self.erase = false;
-            }
-            if option_card(
-                ui,
-                self.erase,
-                tr("Erase (clean restore)"),
-                tr("All data on the device will be deleted."),
-            ) {
-                self.erase = true;
-            }
-        });
-    }
-
     fn device_tab(&mut self, ui: &mut egui::Ui) {
         page_title(
             ui,
@@ -3317,16 +3174,7 @@ impl App {
             tr("Overview of the connected iPhone or iPad."),
         );
         let Some(dev) = self.device().cloned() else {
-            empty_state(
-                ui,
-                "\u{e1e0}",
-                tr("No device connected"),
-                &trf(
-                    "Connect an iPhone or iPad via USB and {}.",
-                    &[&tr(device::no_device_hint())],
-                ),
-                self.scan_error.as_deref(),
-            );
+            self.no_device_state(ui);
             return;
         };
         if dev.product != "?" {
@@ -3337,17 +3185,15 @@ impl App {
             .unwrap_or(dev.kind())
             .to_string();
 
-        if self.devices.len() > 1 {
-            ui.horizontal(|ui| {
-                let devs = self.devices.clone();
-                for d in &devs {
-                    let sel = self.selected_device.as_deref() == Some(d.key());
+        if self.devices.list().len() > 1 {
+            ui.horizontal_wrapped(|ui| {
+                for d in self.devices.list().to_vec() {
+                    let text = format!("{} [{}]", d.label(), d.mode);
                     if ui
-                        .selectable_label(sel, format!("{} {} [{}]", d.kind(), d.name, d.mode))
+                        .selectable_label(self.devices.is_current(&d), text)
                         .clicked()
                     {
-                        self.selected_device = Some(d.key().to_string());
-                        self.selection = None;
+                        self.select_device(&d);
                     }
                 }
             });
@@ -3361,6 +3207,31 @@ impl App {
                 ui.add_space(18.0);
                 self.diagnostics_section(ui, &dev, &model);
             });
+    }
+
+    /// Shown instead of a device: what is wrong, or which one to choose.
+    fn no_device_state(&mut self, ui: &mut egui::Ui) {
+        let choose = !self.devices.list().is_empty();
+        let title = if choose {
+            tr("Choose a device")
+        } else {
+            tr("No device connected")
+        };
+        let text = match self.devices.missing() {
+            Some(gone) => trf(
+                "{} is no longer connected. It appears here again as soon as it is back.",
+                &[&gone.label()],
+            ),
+            None => trf(
+                "Connect an iPhone or iPad via USB and {}.",
+                &[&tr(device::no_device_hint())],
+            ),
+        };
+        empty_state(ui, "\u{e1e0}", title, &text, self.device_problem());
+        if choose {
+            ui.add_space(12.0);
+            ui.vertical_centered(|ui| self.device_buttons(ui));
+        }
     }
 
     fn device_overview(&mut self, ui: &mut egui::Ui, dev: &Device, model: &str) {
@@ -3382,6 +3253,9 @@ impl App {
                 });
                 if dev.name != model && dev.name != "-" {
                     ui.label(RichText::new(&dev.name).weak().size(15.0));
+                }
+                if dev.is_locked() {
+                    ui.label(RichText::new(tr(LOCKED)).color(ORANGE));
                 }
                 ui.add_space(12.0);
                 theme::surface(ui, Surface::Card, |ui| {
@@ -3436,7 +3310,7 @@ impl App {
                         )
                         .clicked()
                     {
-                        self.start_exit_recovery();
+                        self.start_exit_recovery(dev.clone());
                     }
                     if ui
                         .add(theme::accent_button(tr("\u{e2de}  Flash"), ACCENT, true))
@@ -3552,15 +3426,15 @@ impl App {
             if ui.button(tr("\u{eaf0}  Export report")).clicked() {
                 match diagnostics::save_report(dev, model, &report) {
                     Ok(path) => {
-                        self.log
-                            .push(format!("Device report saved to {}", path.display()));
-                        self.notice = Some((trf("Report saved to {}", &[&path.display()]), false));
+                        self.log(format!("Device report saved to {}", path.display()));
+                        self.inform(trf("Report saved to {}", &[&path.display()]));
                         if let Some(dir) = path.parent() {
-                            open_path(dir);
+                            self.open_folder(dir);
                         }
                     }
                     Err(e) => {
-                        self.notice = Some((format!("Could not save the report: {e:#}"), true))
+                        let text = trf("Could not save the report: {}", &[&format!("{e:#}")]);
+                        self.warn(text);
                     }
                 }
             }
@@ -3569,12 +3443,9 @@ impl App {
                 .clicked()
             {
                 let udid = dev.udid.clone();
-                self.spawn(move |out| {
-                    let msg = match diagnostics::restart(&udid) {
-                        Ok(()) => tr("Restarting the device").to_string(),
-                        Err(e) => format!("Restart failed: {e:#}"),
-                    };
-                    out.send(Msg::Log(msg));
+                self.start_job(JobKind::Fixed, tr("Restart device"), move |_, _| {
+                    diagnostics::restart(&udid)?;
+                    Ok(tr("Restarting the device").into())
                 });
             }
             if ui
@@ -3582,12 +3453,9 @@ impl App {
                 .clicked()
             {
                 let udid = dev.udid.clone();
-                self.spawn(move |out| {
-                    let msg = match diagnostics::shutdown(&udid) {
-                        Ok(()) => tr("Shutting down the device").to_string(),
-                        Err(e) => format!("Shut down failed: {e:#}"),
-                    };
-                    out.send(Msg::Log(msg));
+                self.start_job(JobKind::Fixed, tr("Shut down device"), move |_, _| {
+                    diagnostics::shutdown(&udid)?;
+                    Ok(tr("Shutting down the device").into())
                 });
             }
         });
@@ -3606,10 +3474,11 @@ impl App {
         state.loading = true;
         let dev = dev.clone();
         self.spawn(move |out| {
-            let result = diagnostics::read(&dev).map_err(|e| format!("{e:#}"));
+            let result = answered(|| diagnostics::read(&dev));
             out.send(Msg::Diagnostics(key, result));
         });
     }
+
     fn toolbox_tab(&mut self, ui: &mut egui::Ui) {
         page_title(ui, tr("Toolbox"), tr("Useful tools for your device."));
         let dev = self.device().cloned();
@@ -3648,7 +3517,9 @@ impl App {
                 tr("Reboot into iOS / iPadOS"),
                 !busy && in_recovery,
             ) {
-                self.start_exit_recovery();
+                if let Some(d) = dev.clone() {
+                    self.start_exit_recovery(d);
+                }
             }
         });
         ui.add_space(14.0);
@@ -3684,9 +3555,7 @@ impl App {
                 tr("Open the backup folder"),
                 true,
             ) {
-                let dir = device::default_backup_dir();
-                let _ = std::fs::create_dir_all(&dir);
-                open_path(&dir);
+                self.open_folder(&self.backup_dir());
             }
             if tool_tile(
                 ui,
@@ -3695,9 +3564,7 @@ impl App {
                 tr("Open the firmware folder"),
                 true,
             ) {
-                if let Ok(dir) = firmware::firmware_dir() {
-                    open_path(&dir);
-                }
+                self.open_firmware_folder();
             }
             if tool_tile(ui, "\u{e2f2}", tr("Log"), tr("Show the activity log"), true) {
                 self.show_log = true;
@@ -3716,7 +3583,7 @@ impl App {
                 self.show_settings = true;
             }
             let checking = matches!(self.update, Some(UpdateState::Checking));
-            if !updater::store_managed()
+            if updater::blocked().is_none()
                 && tool_tile(
                     ui,
                     "\u{e036}",
@@ -3763,7 +3630,10 @@ impl App {
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.label(
-                    RichText::new(format!("\u{e4e0} Required tools missing: {}", self.missing_tools.join(", ")))
+                    RichText::new(trf(
+                        "\u{e4e0} Required tools missing: {}",
+                        &[&self.missing_tools.join(", ")],
+                    ))
                         .strong()
                         .color(ORANGE),
                 );
@@ -3771,7 +3641,7 @@ impl App {
                 ui.label(RichText::new(device::INSTALL_HINT).monospace());
                 if ui.button(tr("Check again")).clicked() {
                     self.missing_tools = device::missing_tools();
-                    self.last_scan = None;
+                    self.rescan();
                 }
             });
         ui.add_space(8.0);
@@ -3779,6 +3649,7 @@ impl App {
 
     fn log_window(&mut self, ctx: &egui::Context) {
         let mut open = self.show_log;
+        let mut folder = false;
         egui::Window::new(tr("Log"))
             .open(&mut open)
             .default_size([760.0, 420.0])
@@ -3792,149 +3663,43 @@ impl App {
                     if ui.button(tr("Clear")).clicked() {
                         self.log.clear();
                     }
+                    if ui.button(tr("Log files")).clicked() {
+                        folder = true;
+                    }
                 });
                 ui.separator();
-                egui::ScrollArea::vertical()
+                let height = ui.text_style_height(&egui::TextStyle::Monospace);
+                egui::ScrollArea::both()
                     .stick_to_bottom(true)
                     .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        for line in &self.log {
-                            ui.label(RichText::new(line).monospace().size(12.0));
+                    .show_rows(ui, height, self.log.len(), |ui, rows| {
+                        for line in &self.log[rows] {
+                            let text = RichText::new(line).monospace().size(12.0);
+                            ui.add(egui::Label::new(text).extend());
                         }
                     });
             });
         self.show_log = open;
-    }
-
-    fn flash_dialog(&mut self, ctx: &egui::Context) {
-        let find_my = self.find_my.clone();
-        let Some(req) = &mut self.pending_flash else {
-            return;
-        };
-        let mut action = None;
-        egui::Modal::new(egui::Id::unique("flash_confirm"))
-            .backdrop_color(Color32::from_black_alpha(140))
-            .frame(theme::surface_frame(Surface::Raised).inner_margin(22))
-            .show(ctx, |ui| {
-                ui.set_width(440.0);
-                ui.heading(tr("Flash firmware"));
-                ui.add_space(8.0);
-                egui::Grid::new("flash_info").num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
-                    ui.label(RichText::new(tr("Device")).weak());
-                    ui.label(format!("{} {} [{}]", req.device.kind(), req.device.product, req.device.mode));
-                    ui.end_row();
-                    ui.label(RichText::new(tr("Firmware")).weak());
-                    ui.label(RichText::new(&req.label).strong());
-                    ui.end_row();
-                    ui.label(RichText::new(tr("Mode")).weak());
-                    ui.label(if req.erase { tr("Erase (clean restore)") } else { tr("Keep data (update)") });
-                    ui.end_row();
-                });
-                if !req.others.is_empty() {
-                    ui.add_space(10.0);
-                    ui.label(RichText::new(tr("Also flash these devices (one after another)")).strong());
-                    for (d, on) in &mut req.others {
-                        let name = format!(
-                            "{} {} - {}",
-                            d.kind(),
-                            d.product,
-                            d.serial.clone().unwrap_or_else(|| d.ecid.clone())
-                        );
-                        ui.checkbox(on, name);
-                    }
-                }
-                ui.add_space(10.0);
-                let find_my_on: Vec<String> = std::iter::once(&req.device)
-                    .chain(req.others.iter().filter(|(_, on)| *on).map(|(d, _)| d))
-                    .filter(|d| find_my.get(d.key()).copied().flatten() == Some(true))
-                    .map(|d| d.serial.clone().unwrap_or_else(|| d.kind().to_string()))
-                    .collect();
-                if req.erase && !find_my_on.is_empty() {
-                    ui.label(
-                        RichText::new(trf(
-                            "\u{e4e0} \"Find My\" is on ({}). After the restore the device can only be set up with the Apple ID and password of its owner. Turn it off in Settings first if the device is handed over.",
-                            &[&find_my_on.join(", ")],
-                        ))
-                        .color(RED),
-                    );
-                }
-                if req.erase {
-                    ui.label(
-                        RichText::new(
-                            tr("\u{e4e0} All data on the device will be deleted. Create a backup first and make sure you know \
-                             the Apple ID password (Activation Lock)."),
-                        )
-                        .color(ORANGE),
-                    );
-                } else {
-                    ui.label(RichText::new(tr("Apps and data are kept. A backup is still recommended.")).weak());
-                }
-                ui.label(RichText::new(tr("Do not disconnect the device until it has rebooted.")).weak());
-                if let Some(b) = req.device.battery.filter(|b| *b < 20) {
-                    ui.label(
-                        RichText::new(trf(
-                            "\u{e4e0} Battery is at {} %. Charge the device first for a reliable restore.",
-                            &[&b],
-                        ))
-                        .color(ORANGE),
-                    );
-                }
-                if firmware::firmware_dir().is_ok_and(|d| firmware::is_cloud_synced(&d)) {
-                    ui.label(
-                        RichText::new(
-                            tr("\u{e4e0} The firmware folder is synced with OneDrive. Pause OneDrive or choose a local \
-                             folder in the settings if the restore fails."),
-                        )
-                        .color(ORANGE)
-                        .small(),
-                    );
-                }
-                ui.add_space(14.0);
-                ui.horizontal(|ui| {
-                    if ui.button(tr("Cancel")).clicked() {
-                        action = Some(false);
-                    }
-                    let txt = if req.erase { tr("Erase & flash") } else { tr("Update") };
-                    if ui.add(theme::accent_button(txt, if req.erase { DANGER } else { ACCENT }, true)).clicked() {
-                        action = Some(true);
-                    }
-                });
-            });
-        match action {
-            Some(true) => {
-                let req = self.pending_flash.take().unwrap();
-                self.start_flash(req);
+        if folder {
+            match firmware::log_dir() {
+                Ok(dir) => self.open_folder(&dir),
+                Err(e) => self.warn(format!("{e:#}")),
             }
-            Some(false) => self.pending_flash = None,
-            None => {}
-        }
-    }
-
-    fn handle_dropped_files(&mut self, ctx: &egui::Context) {
-        let dropped: Vec<PathBuf> = ctx.input(|i| {
-            i.raw
-                .dropped_files
-                .iter()
-                .map(|f| f.path().to_path_buf())
-                .filter(|p| !p.as_os_str().is_empty())
-                .collect()
-        });
-        if let Some(path) = dropped.into_iter().find(|p| {
-            p.extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("ipsw"))
-        }) {
-            self.log(format!("Selected local firmware: {}", path.display()));
-            self.selection = Some(Selection::Local(path));
-            self.tab = Tab::Flash;
-            self.page = FlashPage::SmartFlash;
         }
     }
 }
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.show(ui);
+    }
+}
+
+impl App {
+    fn show(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         self.process_messages();
+        self.guard_window(&ctx);
         self.maybe_scan();
         self.auto_clean();
         self.handle_dropped_files(&ctx);
@@ -4045,8 +3810,13 @@ impl eframe::App for App {
         self.flash_dialog(&ctx);
         self.backup_dialogs(&ctx);
         self.apps_dialog(&ctx);
+        self.delete_firmware_dialog(&ctx);
+        self.failure_dialog(&ctx);
+        self.leaving_dialog(&ctx);
     }
 }
+
+const LOCKED: &str = "Unlock the device and confirm \"Trust this computer\" to see all details.";
 
 /// Selector-bar style tab: plain text, accent pill under the active tab.
 fn tab_button(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
@@ -4475,190 +4245,78 @@ fn file_name(path: &Path) -> String {
         .unwrap_or_default()
 }
 
-/// Restores one device, retrying after the typical connection losses.
-fn restore_device(
-    dev: Device,
-    ipsw: &Path,
-    erase: bool,
-    auto_retry: bool,
-    out: &Out,
-    prefix: &str,
-) -> Result<(), String> {
-    let attempts = if auto_retry { MAX_RESTORE_ATTEMPTS } else { 1 };
-    let mut dev = dev;
-    let mut attempt = 1;
-    loop {
-        if attempt > 1 {
-            out.send(Msg::Log(format!("--- Attempt {attempt} of {attempts} ---")));
-        }
-        out.send(Msg::JobStatus(if attempt > 1 {
-            format!("{prefix}Preparing device (attempt {attempt} of {attempts}) ...")
-        } else {
-            format!("{prefix}Preparing device ...")
-        }));
-        let cmd = device::restore_cmd(&dev, ipsw, erase, false).map_err(|e| format!("{e:#}"))?;
-        let lines = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-        let (line_out, collected) = (out.clone(), lines.clone());
-        // no device queries while idevicerestore talks to the device
-        let lock = device::exclusive();
-        let result = device::run_streaming(cmd, move |l| {
-            if let Ok(mut v) = collected.lock() {
-                v.push(l.clone());
-            }
-            line_out.send(Msg::Log(l));
-        });
-        drop(lock);
-        let lines = lines.lock().map(|v| v.clone()).unwrap_or_default();
-        if let Some(path) = write_restore_log(&lines) {
-            out.send(Msg::Log(format!("Restore log saved to {}", path.display())));
-        }
+/// Where firmware is stored. The folder may be missing.
+fn firmware_folder(settings: &Settings) -> PathBuf {
+    let custom = settings.firmware_dir.clone();
+    custom.unwrap_or_else(firmware::default_firmware_dir)
+}
 
-        let Err(e) = result else {
-            return Ok(());
-        };
-        let detail = match last_error_line(&lines) {
-            Some(line) => format!("{line} ({e:#})"),
-            None => format!("{e:#}"),
-        };
-        let upload_failed = lines.iter().any(|l| l.contains("Unable to upload data"));
-        if attempt >= attempts || !retryable(&lines) || dev.ecid.is_empty() {
-            let mut msg = if attempt > 1 {
-                format!("{detail} - failed after {attempt} attempts")
-            } else {
-                detail
-            };
-            if upload_failed {
-                msg.push_str(
-                    ". The device does not accept data over USB. Close the Apple Devices app / iTunes, \
-                     force restart the device into recovery or DFU mode, use a USB port directly on \
-                     the computer and try again.",
-                );
-                if drivers::supported() {
-                    msg.push_str(
-                        " Newer iPhones often need the classic iTunes drivers for this: \
-                         Toolbox \u{2192} Apple Drivers installs them.",
-                    );
-                }
-            }
-            return Err(msg);
+/// Downloads Apple's installer and unpacks the driver package, checking the
+/// signature of both.
+fn fetch_driver(cancel: &AtomicBool, report: &job::Report) -> anyhow::Result<drivers::Sealed> {
+    let text = tr("Downloading the iTunes installer from apple.com ...");
+    report.status(text);
+    let mut last = None;
+    let installer = drivers::download_installer(cancel, |done, total| {
+        let percent = (done * 100).checked_div(total);
+        if percent != last {
+            last = percent;
+            report.progress(text, percent.map(|p| p as f32));
         }
-        if upload_failed {
-            // A USB reset often clears a stuck recovery-mode connection.
-            out.send(Msg::Log(
-                "Upload failed - resetting the USB connection".into(),
-            ));
-            let _lock = device::exclusive();
-            device::reset_recovery_usb();
-            std::thread::sleep(Duration::from_secs(3));
-        }
+    })?;
+    report.log(format!("Installer verified: {}", installer.display()));
+    report.status(tr("Unpacking the driver package ..."));
+    let msi = drivers::extract_driver(&installer)?;
+    crate::download::check(cancel)?;
+    Ok(msi)
+}
 
-        // Typical failure: the connection to the device is lost when it
-        // switches into restore mode and it boots back. Wait until it is
-        // back and start over.
-        out.send(Msg::Log(format!(
-            "Attempt {attempt} failed: {detail}. Waiting for the device to reconnect ..."
-        )));
-        out.send(Msg::JobStatus(format!(
-            "{prefix}Waiting for the device to reconnect ..."
-        )));
-        let mut found = device::wait_for_device(&dev.ecid, Duration::from_secs(60));
-        if found.is_none() {
-            // A device that lost the connection in restore mode keeps
-            // showing the progress bar and never comes back on its own.
-            let steps = Family::from_product(&dev.product)
-                .map(|f| f.recovery_steps().join(" "))
-                .unwrap_or_else(|| tr("Force restart the device into recovery mode.").into());
-            out.send(Msg::Log(format!(
-                "The device did not come back by itself. Force restart it into recovery mode: {steps}"
-            )));
-            out.send(Msg::JobStatus(
-                tr("Force restart the device into recovery mode - Obsidia continues automatically")
-                    .into(),
-            ));
-            found = device::wait_for_device(&dev.ecid, Duration::from_secs(600));
-        }
-        match found {
-            Some(found) => {
-                out.send(Msg::Log(format!(
-                    "Device is back in {} mode, retrying in a few seconds",
-                    found.mode
-                )));
-                dev = found;
-                // give the device time to settle after reconnecting
-                std::thread::sleep(Duration::from_secs(5));
-            }
-            None => {
-                return Err(format!(
-                    "{detail} - the device did not reconnect within 10 minutes. Put it into recovery or DFU mode and try again."
-                ))
-            }
-        }
-        attempt += 1;
+enum FolderAction {
+    Changed,
+    /// The folder that was chosen can't be used.
+    Refused(String),
+    Open(PathBuf),
+}
+
+/// Shows a folder with buttons to change, reset and open it.
+fn folder_setting(
+    ui: &mut egui::Ui,
+    title: &str,
+    custom: &mut Option<PathBuf>,
+    default: impl FnOnce() -> PathBuf,
+    synced: &str,
+) -> Option<FolderAction> {
+    let current = custom.clone().unwrap_or_else(default);
+    ui.label(RichText::new(current.display().to_string()).small());
+    if firmware::is_cloud_synced(&current) {
+        ui.label(RichText::new(synced).color(ORANGE).small());
     }
-}
-
-/// Extract a trailing percentage like "... 42.5%" from a progress line.
-fn parse_percent(line: &str) -> Option<f32> {
-    let end = line.rfind('%')?;
-    let start = line[..end]
-        .rfind(|c: char| !(c.is_ascii_digit() || c == '.'))
-        .map_or(0, |i| i + 1);
-    line[start..end]
-        .parse::<f32>()
-        .ok()
-        .filter(|p| (0.0..=100.0).contains(p))
-}
-
-fn open_path(path: &Path) {
-    let program = if cfg!(windows) {
-        "explorer"
-    } else if cfg!(target_os = "macos") {
-        "open"
-    } else {
-        "xdg-open"
-    };
-    let _ = std::process::Command::new(program).arg(path).spawn();
-}
-
-/// Most useful error printed by idevicerestore. stdout and stderr arrive out
-/// of order, so an answer from Apple's signing server wins over the generic
-/// last error line.
-fn last_error_line(lines: &[String]) -> Option<String> {
-    if let Some(tss) = lines.iter().find(|l| l.contains("TSS server returned")) {
-        let message = tss
-            .split("MESSAGE=")
-            .nth(1)
-            .map(|m| m.trim().to_string())
-            .unwrap_or_else(|| tss.trim().to_string());
-        let status = tss
-            .split("STATUS=")
-            .nth(1)
-            .and_then(|s| s.split('&').next())
-            .unwrap_or("?");
-        let hint = match status {
-            "94" => " Apple refused to sign this firmware for this device. Make sure the version is still signed; if it is, the bundled restore tool may be outdated.",
-            _ => "",
-        };
-        return Some(format!(
-            "Apple signing server (status {status}): {message}.{hint}"
-        ));
-    }
-    lines
-        .iter()
-        .rev()
-        .find_map(|l| l.find("ERROR:").map(|i| l[i..].trim().to_string()))
-}
-
-/// Save the output of a restore to Documents/Obsidia/Logs.
-fn write_restore_log(lines: &[String]) -> Option<PathBuf> {
-    let dir = firmware::logs_dir().ok()?;
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let path = dir.join(format!("restore-{stamp}.log"));
-    std::fs::write(&path, lines.join("\n")).ok()?;
-    Some(path)
+    let mut action = None;
+    ui.horizontal(|ui| {
+        if ui.button(tr("Change ...")).clicked() {
+            let chosen = rfd::FileDialog::new()
+                .set_title(title)
+                .set_directory(&current)
+                .pick_folder();
+            if let Some(dir) = chosen {
+                action = Some(match firmware::check_writable(&dir) {
+                    Ok(()) => {
+                        *custom = Some(dir);
+                        FolderAction::Changed
+                    }
+                    Err(e) => FolderAction::Refused(format!("{e:#}")),
+                });
+            }
+        }
+        if custom.is_some() && ui.button(tr("Reset to default")).clicked() {
+            *custom = None;
+            action = Some(FolderAction::Changed);
+        }
+        if ui.button(tr("Open")).clicked() {
+            action = Some(FolderAction::Open(current.clone()));
+        }
+    });
+    action
 }
 
 fn steps(ui: &mut egui::Ui, steps: &[&'static str]) {
@@ -4718,7 +4376,7 @@ fn steps_overview(ui: &mut egui::Ui, timeline: &[crate::guides::Phase], current:
         ui.horizontal(|ui| {
             ui.label(RichText::new(marker).color(color));
             let duration = if phase.secs < 3.0 {
-                "quick".to_string()
+                tr("quick").to_string()
             } else {
                 format!("{:.0} s", phase.secs)
             };
@@ -4731,57 +4389,6 @@ fn steps_overview(ui: &mut egui::Ui, timeline: &[crate::guides::Phase], current:
             ui.label(text);
         });
     }
-}
-
-const MAX_RESTORE_ATTEMPTS: u32 = 3;
-
-/// A retry only makes sense for connection problems, not if Apple refused to
-/// sign the firmware or the IPSW does not fit the device.
-fn retryable(lines: &[String]) -> bool {
-    let fatal = [
-        "TSS server returned",
-        "isn't eligible",
-        tr("not compatible"),
-        "No matching build identity",
-        "checksum",
-        "Unable to open ipsw",
-    ];
-    !lines.iter().any(|l| fatal.iter().any(|f| l.contains(f)))
-}
-
-/// Checks before a restore so it doesn't fail halfway through.
-fn preflight(ipsw: &Path) -> anyhow::Result<()> {
-    let blocking = device::blocking_apple_apps();
-    if !blocking.is_empty() {
-        anyhow::bail!(
-            "Please close {} first. It takes over devices in recovery mode, so the firmware can't be \
-             uploaded.",
-            blocking.join(" and ")
-        );
-    }
-    if device::apple_service_running() == Some(false) {
-        anyhow::bail!(
-            "The Apple Mobile Device Service is not running. Install or repair the Apple Devices app \
-             (or iTunes), or start the service in services.msc."
-        );
-    }
-    // idevicerestore extracts the root filesystem next to the IPSW.
-    let size = std::fs::metadata(ipsw).map(|m| m.len()).unwrap_or(0);
-    let extracted = ipsw.with_extension("").is_dir();
-    if let (Some(dir), false) = (ipsw.parent(), extracted) {
-        if let Some(free) = firmware::free_space(dir) {
-            let needed = size + 1024 * 1024 * 1024;
-            if free < needed {
-                anyhow::bail!(
-                    "Not enough free disk space in {}: {} needed, {} available.",
-                    dir.display(),
-                    HumanBytes(needed),
-                    HumanBytes(free)
-                );
-            }
-        }
-    }
-    Ok(())
 }
 
 /// Card at the bottom of the sidebar that marks Obsidia as a MirraNET

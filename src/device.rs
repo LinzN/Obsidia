@@ -1,9 +1,17 @@
 //! Device detection and external tool handling (libimobiledevice).
 
-use anyhow::{anyhow, Result};
+use crate::download::{self, Cancelled};
+use crate::i18n::{tr, trf};
+use crate::lock::FileLock;
+use crate::{system, usb};
+use anyhow::{anyhow, bail, Result};
 use std::collections::HashMap;
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 pub const REQUIRED_TOOLS: &[&str] = &["idevice_id", "ideviceinfo", "irecovery", "idevicerestore"];
@@ -18,11 +26,12 @@ Otherwise:
 3. Add C:\\msys64\\ucrt64\\bin to PATH, put the tools into a 'tools' folder next to
    obsidia.exe, or set OBSIDIA_TOOLS to their directory";
 #[cfg(target_os = "macos")]
-pub const INSTALL_HINT: &str = "brew install libimobiledevice libirecovery idevicerestore";
+pub const INSTALL_HINT: &str =
+    "brew install libimobiledevice libirecovery idevicerestore ideviceinstaller";
 #[cfg(all(unix, not(target_os = "macos")))]
 pub const INSTALL_HINT: &str = "\
-Debian/Ubuntu: sudo apt install libimobiledevice-utils irecovery idevicerestore usbmuxd
-Arch:          sudo pacman -S libimobiledevice libirecovery idevicerestore usbmuxd";
+Debian/Ubuntu: sudo apt install libimobiledevice-utils irecovery idevicerestore ideviceinstaller usbmuxd
+Arch:          sudo pacman -S libimobiledevice libirecovery idevicerestore ideviceinstaller usbmuxd";
 
 /// Directories searched for the libimobiledevice tools, in order of priority:
 /// `$OBSIDIA_TOOLS`, `<exe dir>/tools`, `<exe dir>`, `$PATH`, and on
@@ -57,13 +66,17 @@ fn tool_dirs() -> Vec<PathBuf> {
             dirs.push(PathBuf::from(d));
         }
     }
+    // PATH can contain empty and relative entries. They would make the tool
+    // depend on the folder Obsidia was started from.
+    dirs.retain(|d| d.is_absolute());
     dirs
 }
 
 /// True if `name` is an executable somewhere in PATH.
+#[cfg(target_os = "linux")]
 pub fn command_exists(name: &str) -> bool {
     std::env::var_os("PATH")
-        .map(|p| std::env::split_paths(&p).any(|d| d.join(name).is_file()))
+        .map(|p| std::env::split_paths(&p).any(|d| d.is_absolute() && d.join(name).is_file()))
         .unwrap_or(false)
 }
 
@@ -129,10 +142,11 @@ pub fn tool_cmd(name: &str) -> Result<Command> {
 
 /// Turn a process start failure into an actionable error message.
 pub fn spawn_error(name: &str, e: std::io::Error) -> anyhow::Error {
+    let code = e.raw_os_error().filter(|_| cfg!(windows));
     // ERROR_APPCONTROL_POLICY (4551) / ERROR_ACCESS_DISABLED_BY_POLICY (1260):
     // Windows Smart App Control or an App Control policy refused to run the
     // (unsigned) tool.
-    if matches!(e.raw_os_error(), Some(4551) | Some(1260)) {
+    if matches!(code, Some(4551 | 1260)) {
         return anyhow!(
             "Windows blocked '{name}' (Smart App Control / App Control policy). \
              The bundled libimobiledevice tools are not code-signed. Turn off Smart App Control \
@@ -140,117 +154,393 @@ pub fn spawn_error(name: &str, e: std::io::Error) -> anyhow::Error {
              and remove the 'tools' folder next to obsidia.exe. ({e})"
         );
     }
-    anyhow!("failed to execute '{name}': {e}")
+    // ERROR_VIRUS_INFECTED / ERROR_VIRUS_DELETED
+    if matches!(code, Some(225 | 226)) {
+        return anyhow!(trf(
+            "The virus scanner has blocked \"{}\". Add an exception for the Obsidia folder. ({})",
+            &[&name, &e]
+        ));
+    }
+    anyhow!(trf("\"{}\" could not be started: {}", &[&name, &e]))
 }
 
-/// Run a tool and return stdout; `Ok(None)` if it exited non-zero.
-pub fn run(name: &str, args: &[&str]) -> Result<Option<String>> {
-    // Device queries must never hang: a stuck helper keeps the USB device
-    // open and breaks every following operation, including restores.
-    let timeout = match name {
-        "irecovery" | "idevice_id" => Duration::from_secs(8),
-        "ideviceinfo" => Duration::from_secs(15),
-        _ => Duration::from_secs(60),
-    };
-    run_with_timeout(name, args, timeout)
+/// What a tool printed and how it ended.
+#[derive(Debug, Clone, Default)]
+pub struct Output {
+    /// Exit code; `None` if the tool was stopped or crashed.
+    pub code: Option<i32>,
+    pub timed_out: bool,
+    pub stdout: String,
+    pub stderr: String,
 }
 
-/// Run a tool, give up (and kill it) after `timeout`. `Ok(None)` if it failed
-/// or timed out.
-pub fn run_with_timeout(name: &str, args: &[&str], timeout: Duration) -> Result<Option<String>> {
-    use std::io::Read;
+impl Output {
+    pub fn ok(&self) -> bool {
+        self.code == Some(0)
+    }
 
-    let mut child = tool_cmd(name)?
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| spawn_error(name, e))?;
+    /// Everything that was printed, line by line.
+    pub fn lines(&self) -> impl Iterator<Item = &str> {
+        self.stderr
+            .lines()
+            .chain(self.stdout.lines())
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+    }
 
-    // read stdout on a thread so a full pipe can't block the child
-    let mut stdout = child.stdout.take().expect("stdout is piped");
-    let reader = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = stdout.read_to_end(&mut buf);
-        buf
-    });
-
-    let start = Instant::now();
-    let status = loop {
-        if let Some(status) = child.try_wait()? {
-            break Some(status);
+    /// Why it failed, for the user.
+    pub fn reason(&self) -> String {
+        if self.timed_out {
+            return tr("The device does not answer.").into();
         }
-        if start.elapsed() >= timeout {
-            let _ = child.kill();
-            let _ = child.wait();
-            break None;
+        let line = self
+            .lines()
+            .find(|l| {
+                let l = l.to_lowercase();
+                ["error", "fail", "could not", "unable", "not found"]
+                    .iter()
+                    .any(|w| l.contains(w))
+            })
+            .or_else(|| self.lines().last());
+        match (line, self.code) {
+            (Some(line), _) => explain(line),
+            (None, Some(code)) => trf("The tool ended with exit code {}.", &[&code]),
+            (None, None) => tr("The tool crashed.").into(),
         }
-        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Adds what to do to the most common messages of the libimobiledevice tools.
+pub fn explain(line: &str) -> String {
+    let text = line
+        .trim()
+        .trim_start_matches("ERROR:")
+        .trim_start_matches("Error:")
+        .trim();
+    let lower = text.to_lowercase();
+    let known = |words: &[&str]| words.iter().any(|w| lower.contains(w));
+    let hint = if known(&[
+        "pairing dialog response pending",
+        "(-19)",
+        "code -19",
+        "not paired",
+        "accept the trust",
+    ]) {
+        tr("Unlock the device and confirm \"Trust this computer\".")
+    } else if known(&["user denied pairing", "(-18)", "code -18"]) {
+        tr("\"Trust this computer\" was declined on the device. Disconnect it, connect it again and confirm.")
+    } else if known(&[
+        "password protected",
+        "(-17)",
+        "code -17",
+        "device is locked",
+    ]) {
+        tr("Unlock the device and try again.")
+    } else if known(&["no device found", "no device with udid", "device not found"]) {
+        tr("The device is no longer connected.")
+    } else {
+        return text.to_string();
     };
-    let output = reader.join().unwrap_or_default();
-    Ok(match status {
-        Some(s) if s.success() => Some(String::from_utf8_lossy(&output).into_owned()),
-        _ => None,
+    format!("{hint} ({text})")
+}
+
+/// Reads a pipe on its own thread, so a full pipe can't block the tool.
+fn read_pipe(
+    stream: Option<impl Read + Send + 'static>,
+    mut on_data: impl FnMut(&[u8]) + Send + 'static,
+) -> JoinHandle<()> {
+    std::thread::spawn(move || {
+        let Some(mut stream) = stream else { return };
+        let mut buf = [0u8; 8192];
+        loop {
+            match stream.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => on_data(&buf[..n]),
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(_) => break,
+            }
+        }
+        on_data(&[]);
     })
 }
 
-/// Runs a tool and returns whether it succeeded together with everything it
-/// printed (stdout and stderr), so error messages can be shown.
-pub fn run_full(name: &str, args: &[&str], timeout: Duration) -> Result<(bool, String)> {
-    use std::io::Read;
+/// Waits until everything has been read that a tool has printed. The tool has
+/// ended, but something it has started can keep the pipe open.
+fn finish(readers: &[JoinHandle<()>]) {
+    let start = Instant::now();
+    while readers.iter().any(|r| !r.is_finished()) && start.elapsed() < Duration::from_secs(3) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
 
-    let mut child = tool_cmd(name)?
-        .args(args)
+/// Runs a tool and collects what it prints. It is stopped after `timeout`: a
+/// stuck helper would keep the USB device open and break everything that
+/// follows, including a restore.
+///
+/// Fails if the tool can't be started at all, which must not be mistaken for
+/// "no device connected".
+pub fn exec(name: &str, args: &[&str], timeout: Duration) -> Result<Output> {
+    let mut cmd = tool_cmd(name)?;
+    cmd.args(args);
+    exec_cmd(cmd, name, timeout)
+}
+
+/// Like [`exec`], for a prepared command.
+pub fn exec_cmd(mut cmd: Command, name: &str, timeout: Duration) -> Result<Output> {
+    let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| spawn_error(name, e))?;
-    let mut stdout = child.stdout.take().expect("stdout is piped");
-    let mut stderr = child.stderr.take().expect("stderr is piped");
-    let out_reader = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = stdout.read_to_end(&mut buf);
-        buf
-    });
-    let err_reader = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = stderr.read_to_end(&mut buf);
-        buf
-    });
-    let start = Instant::now();
-    let ok = loop {
-        if let Some(status) = child.try_wait()? {
-            break status.success();
-        }
-        if start.elapsed() >= timeout {
-            let _ = child.kill();
-            let _ = child.wait();
-            break false;
-        }
-        std::thread::sleep(Duration::from_millis(50));
+    let (stdout, stderr) = (Arc::new(Mutex::new(Vec::new())), Arc::default());
+    let into = |text: &Arc<Mutex<Vec<u8>>>| {
+        let text = Arc::clone(text);
+        move |data: &[u8]| text.lock().unwrap_or_else(|e| e.into_inner()).extend(data)
     };
-    let mut text = String::from_utf8_lossy(&out_reader.join().unwrap_or_default()).into_owned();
-    text.push_str(&String::from_utf8_lossy(
-        &err_reader.join().unwrap_or_default(),
-    ));
-    Ok((ok, text))
+    let readers = [
+        read_pipe(child.stdout.take(), into(&stdout)),
+        read_pipe(child.stderr.take(), into(&stderr)),
+    ];
+    let start = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if start.elapsed() < timeout => std::thread::sleep(Duration::from_millis(20)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    finish(&readers);
+    let text = |of: &Mutex<Vec<u8>>| {
+        let text = of.lock().unwrap_or_else(|e| e.into_inner());
+        String::from_utf8_lossy(&text).into_owned()
+    };
+    let out = Output {
+        code: status.and_then(|s| s.code()),
+        timed_out: status.is_none(),
+        stdout: text(&stdout),
+        stderr: text(&stderr),
+    };
+    match broken_installation(&out) {
+        Some(reason) => Err(anyhow!(trf(
+            "\"{}\" can't run on this computer: {}. Reinstall Obsidia or the libimobiledevice tools.",
+            &[&name, &reason]
+        ))),
+        None => Ok(out),
+    }
+}
+
+/// Recognises tools whose libraries are missing or don't fit.
+fn broken_installation(out: &Output) -> Option<String> {
+    if cfg!(windows) {
+        // STATUS_DLL_NOT_FOUND, _INVALID_IMAGE_FORMAT, _ENTRYPOINT_NOT_FOUND,
+        // _DLL_INIT_FAILED
+        let code = out.code? as u32;
+        return [0xC000_0135, 0xC000_007B, 0xC000_0139, 0xC000_0142]
+            .contains(&code)
+            .then(|| {
+                trf(
+                    "a program library (DLL) is missing or damaged, code {}",
+                    &[&format!("{code:X}")],
+                )
+            });
+    }
+    if out.ok() {
+        return None;
+    }
+    out.stderr
+        .lines()
+        .find(|l| {
+            l.contains("error while loading shared libraries") || l.contains("Library not loaded")
+        })
+        .map(|l| l.trim().to_string())
+}
+
+/// Runs a short query and returns what it printed; `Ok(None)` if it failed
+/// or did not answer in time.
+pub fn run(name: &str, args: &[&str]) -> Result<Option<String>> {
+    let timeout = match name {
+        "irecovery" | "idevice_id" => 8,
+        "ideviceinfo" => 15,
+        _ => 60,
+    };
+    let out = exec(name, args, Duration::from_secs(timeout))?;
+    Ok(out.ok().then_some(out.stdout))
+}
+
+/// Runs a long operation and passes on every line it prints. Lines are split
+/// on `\n` and `\r` so that progress updates arrive live. Fails with
+/// [`Cancelled`] if `cancel` was set; how it ended is up to the caller, as
+/// not every tool reports problems with its exit code.
+pub fn run_streaming(
+    mut cmd: Command,
+    stdin: Stdio,
+    cancel: &AtomicBool,
+    on_line: impl Fn(String) + Send + Sync + 'static,
+) -> Result<ExitStatus> {
+    download::check(cancel)?;
+    let program = Path::new(cmd.get_program())
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut child = cmd
+        .stdin(stdin)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| spawn_error(&program, e))?;
+
+    let on_line = Arc::new(on_line);
+    let by_line = || {
+        let on_line = Arc::clone(&on_line);
+        let mut line = Vec::new();
+        move |data: &[u8]| {
+            // the end of the output also ends the line
+            let data = if data.is_empty() { b"\n" } else { data };
+            for &b in data {
+                if b != b'\n' && b != b'\r' {
+                    line.push(b);
+                } else if !line.is_empty() {
+                    on_line(String::from_utf8_lossy(&line).into_owned());
+                    line.clear();
+                }
+            }
+        }
+    };
+    let readers = [
+        read_pipe(child.stdout.take(), by_line()),
+        read_pipe(child.stderr.take(), by_line()),
+    ];
+    let result = loop {
+        if download::check(cancel).is_err() {
+            stop(&mut child);
+            break Err(anyhow!(Cancelled));
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+            Err(e) => {
+                stop(&mut child);
+                break Err(e.into());
+            }
+        }
+    };
+    finish(&readers);
+    result
+}
+
+/// Ends a tool, giving it the chance to say goodbye to the device first.
+fn stop(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        // SAFETY: signals a child process that has not been waited for yet.
+        unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(8) {
+            if !matches!(child.try_wait(), Ok(None)) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Tools that are there but can't run, with the reason. Finds a damaged
+/// installation before a device is touched.
+pub fn unusable_tools() -> Vec<String> {
+    REQUIRED_TOOLS
+        .iter()
+        .filter(|t| find_tool(t).is_some())
+        .filter_map(|t| {
+            exec(t, &["--version"], Duration::from_secs(15))
+                .err()
+                .map(|e| format!("{e:#}"))
+        })
+        .collect()
 }
 
 /// Keeps queries away from the device while a restore or backup runs,
 /// otherwise they compete for the USB connection. Queries can run in
-/// parallel with each other.
+/// parallel with each other. The lock file does the same for other copies of
+/// Obsidia, including a restore that goes on after Obsidia was closed.
 static DEVICE_LOCK: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
-/// Exclusive access to the device for a longer operation (e.g. a restore).
-pub fn exclusive() -> std::sync::RwLockWriteGuard<'static, ()> {
-    DEVICE_LOCK.write().unwrap_or_else(|e| e.into_inner())
+fn lock_file() -> Option<PathBuf> {
+    Some(crate::firmware::cache_dir().ok()?.join("device.lock"))
 }
 
-/// Shared access for short queries.
-pub(crate) fn shared() -> std::sync::RwLockReadGuard<'static, ()> {
-    DEVICE_LOCK.read().unwrap_or_else(|e| e.into_inner())
+fn in_use_elsewhere() -> anyhow::Error {
+    anyhow!(tr(
+        "Another copy of Obsidia is working with a device. Wait until it has finished."
+    ))
+}
+
+/// Exclusive access to the devices. The file is released first, see [`shared`].
+pub struct Exclusive {
+    file: Option<FileLock>,
+    _local: std::sync::RwLockWriteGuard<'static, ()>,
+}
+
+impl Exclusive {
+    /// Standard input for the tool that does the work. It holds the lock as
+    /// long as the tool is running.
+    pub fn stdin(&self) -> Stdio {
+        self.file.as_ref().map_or_else(Stdio::null, FileLock::stdin)
+    }
+}
+
+/// Exclusive access to the device for a longer operation (e.g. a restore).
+/// Waits for running queries to finish.
+pub fn exclusive() -> Result<Exclusive> {
+    let local = DEVICE_LOCK.write().unwrap_or_else(|e| e.into_inner());
+    let start = Instant::now();
+    let file = loop {
+        match lock_file().map(|p| FileLock::exclusive(&p)) {
+            Some(Ok(Some(file))) => break Some(file),
+            Some(Ok(None)) if start.elapsed() < Duration::from_secs(20) => {
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            Some(Ok(None)) => return Err(in_use_elsewhere()),
+            // no file locks here: only this copy of Obsidia is protected
+            Some(Err(_)) | None => break None,
+        }
+    };
+    Ok(Exclusive {
+        file,
+        _local: local,
+    })
+}
+
+pub struct Shared {
+    _file: Option<FileLock>,
+    _local: std::sync::RwLockReadGuard<'static, ()>,
+}
+
+/// Shared access for short queries. Fails if another copy of Obsidia needs
+/// the device for itself.
+pub fn shared() -> Result<Shared> {
+    let local = DEVICE_LOCK.read().unwrap_or_else(|e| e.into_inner());
+    let start = Instant::now();
+    let file = loop {
+        match lock_file().map(|p| FileLock::shared(&p)) {
+            Some(Ok(Some(file))) => break Some(file),
+            Some(Ok(None)) if start.elapsed() < Duration::from_secs(1) => {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Some(Ok(None)) => return Err(in_use_elsewhere()),
+            Some(Err(_)) | None => break None,
+        }
+    };
+    Ok(Shared {
+        _file: file,
+        _local: local,
+    })
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -284,6 +574,9 @@ pub struct Device {
     pub serial: Option<String>,
     pub battery: Option<u8>,
     pub capacity: Option<u64>,
+    /// Whether the device was unlocked and "Trust this computer" confirmed.
+    /// `None` until it is known. Not needed outside normal mode.
+    pub trusted: Option<bool>,
 }
 
 impl Device {
@@ -299,13 +592,63 @@ impl Device {
         }
     }
 
-    /// Stable identifier used for selection (UDID in normal mode, ECID otherwise).
+    /// UDID in normal mode, ECID otherwise. It changes with the mode, see
+    /// [`Device::is`].
     pub fn key(&self) -> &str {
         if self.udid.is_empty() {
             &self.ecid
         } else {
             &self.udid
         }
+    }
+
+    /// Whether both are the same device, in whatever mode.
+    pub fn is(&self, other: &Device) -> bool {
+        same_device(self, &other.ecid) || (!self.key().is_empty() && self.key() == other.key())
+    }
+
+    /// The device does not answer questions, because it is locked or does not
+    /// trust this computer.
+    pub fn is_locked(&self) -> bool {
+        self.mode == Mode::Normal && self.trusted == Some(false)
+    }
+
+    /// Name that can't be confused with another device:
+    /// `iPhone "Anna" (F2LXK1ABCD)`.
+    pub fn label(&self) -> String {
+        let mut label = self.kind().to_string();
+        match self.name.as_str() {
+            "" | "?" | "-" => {}
+            // in recovery mode the name is the model
+            name if self.mode != Mode::Normal => label = name.to_string(),
+            name => label.push_str(&format!(" \"{name}\"")),
+        }
+        let id = self
+            .serial
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                if self.ecid.is_empty() {
+                    &self.udid
+                } else {
+                    &self.ecid
+                }
+            });
+        if !id.is_empty() {
+            label.push_str(&format!(" ({id})"));
+        }
+        label
+    }
+
+    /// Whether `id` means this device: a UDID, serial number or ECID (decimal
+    /// or hexadecimal).
+    pub fn is_called(&self, id: &str) -> bool {
+        let id = id.trim();
+        let same = |own: &str| !own.is_empty() && own.eq_ignore_ascii_case(id);
+        same(&self.udid)
+            || self.serial.as_deref().is_some_and(same)
+            || same_device(self, id)
+            || same_device(self, &format!("0x{id}"))
     }
 }
 
@@ -339,7 +682,7 @@ struct Cached {
     pending: bool,
 }
 
-static DETAILS: std::sync::Mutex<Option<HashMap<String, Cached>>> = std::sync::Mutex::new(None);
+static DETAILS: Mutex<Option<HashMap<String, Cached>>> = Mutex::new(None);
 
 /// Full details are re-read after this time (battery level).
 const DETAILS_TTL: Duration = Duration::from_secs(30);
@@ -350,11 +693,22 @@ fn details() -> std::sync::MutexGuard<'static, Option<HashMap<String, Cached>>> 
     DETAILS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// UDIDs since 2018 contain the ECID: `00008120-001319160286001E`.
+fn ecid_in(udid: &str) -> Option<String> {
+    let (chip, ecid) = udid.split_once('-')?;
+    let hex = |s: &str, len| s.len() == len && s.chars().all(|c| c.is_ascii_hexdigit());
+    (hex(chip, 8) && hex(ecid, 16)).then(|| format!("0x{ecid}"))
+}
+
 fn device_from_info(udid: &str, info: &HashMap<String, String>) -> Device {
     Device {
         mode: Mode::Normal,
         udid: udid.to_string(),
-        ecid: info.get("UniqueChipID").cloned().unwrap_or_default(),
+        ecid: info
+            .get("UniqueChipID")
+            .cloned()
+            .or_else(|| ecid_in(udid))
+            .unwrap_or_default(),
         product: info
             .get("ProductType")
             .cloned()
@@ -368,16 +722,15 @@ fn device_from_info(udid: &str, info: &HashMap<String, String>) -> Device {
         serial: info.get("SerialNumber").cloned(),
         battery: None,
         capacity: None,
+        trusted: None,
     }
 }
 
 /// Basic information over an unpaired connection: fast and works before
 /// the user confirmed "Trust this computer".
 fn basic_info(udid: &str) -> Option<Device> {
-    let out = run_with_timeout("ideviceinfo", &["-u", udid, "-s"], Duration::from_secs(5))
-        .ok()
-        .flatten()?;
-    let info = parse_kv(&out);
+    let out = exec("ideviceinfo", &["-u", udid, "-s"], Duration::from_secs(5)).ok()?;
+    let info = parse_kv(&out.stdout);
     info.contains_key("ProductType")
         .then(|| device_from_info(udid, &info))
 }
@@ -389,6 +742,7 @@ fn full_info(udid: &str) -> Option<Device> {
         return None;
     }
     let mut dev = device_from_info(udid, &info);
+    dev.trusted = Some(true);
     dev.battery = query(
         udid,
         Some("com.apple.mobile.battery"),
@@ -403,16 +757,17 @@ fn full_info(udid: &str) -> Option<Device> {
 /// Reads the full details of `udid` on a background thread.
 fn refresh_details(udid: String) {
     std::thread::spawn(move || {
-        let full = {
-            let _lock = shared();
-            full_info(&udid)
-        };
+        let full = shared().ok().and_then(|_lock| full_info(&udid));
         let mut map = details();
         let Some(entry) = map.as_mut().and_then(|m| m.get_mut(&udid)) else {
             return; // unplugged in the meantime
         };
         entry.pending = false;
         entry.fetched = Instant::now();
+        if full.is_none() {
+            // locked, or the trust was withdrawn
+            entry.device.trusted = Some(false);
+        }
         if let Some(mut dev) = full {
             // keep what the basic query found if the full one lacks it
             if dev.ecid.is_empty() {
@@ -424,15 +779,24 @@ fn refresh_details(udid: String) {
     });
 }
 
-/// Devices booted into iOS/iPadOS (visible via usbmuxd / Apple Mobile Device Service).
+/// Devices booted into iOS/iPadOS (visible via usbmuxd / Apple Mobile Device
+/// Service). Quick, even if there are none.
 pub fn normal_devices() -> Result<Vec<Device>> {
-    let list = run("idevice_id", &["-l"])?.unwrap_or_default();
-    let udids: Vec<String> = list
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .map(String::from)
-        .collect();
+    let _lock = shared()?;
+    let out = exec("idevice_id", &["-l"], Duration::from_secs(8))?;
+    if out.timed_out {
+        bail!(tr(
+            "The system service for Apple devices does not answer. Disconnect the device and connect it again, or restart the computer."
+        ));
+    }
+    // On Linux usbmuxd only runs while a device is connected, so an error
+    // usually means that there is none; see `connection_problem` for the rest.
+    let mut udids: Vec<String> = Vec::new();
+    for udid in out.stdout.lines().map(str::trim) {
+        if out.ok() && !udid.is_empty() && !udids.iter().any(|u| u == udid) {
+            udids.push(udid.to_string());
+        }
+    }
 
     // forget unplugged devices, so details are read again on reconnect
     details()
@@ -479,43 +843,135 @@ pub fn normal_devices() -> Result<Vec<Device>> {
     Ok(devs)
 }
 
-/// A device in Recovery or DFU mode (irecovery handles one at a time).
-pub fn recovery_device() -> Result<Option<Device>> {
-    let Some(out) = run("irecovery", &["-q"])? else {
-        return Ok(None);
+/// How often `irecovery` is asked although no device in recovery mode is seen
+/// on USB, in case Apple introduces a mode Obsidia doesn't know yet.
+const ASK_ANYWAY: Duration = Duration::from_secs(30);
+
+/// Devices in Recovery or DFU mode. Can take several seconds if there is
+/// none, as irecovery waits for one.
+pub fn recovery_devices() -> Result<Vec<Device>> {
+    static ASKED: Mutex<Option<Instant>> = Mutex::new(None);
+    let mut ecids = Vec::new();
+    if let Some(devices) = usb::apple_devices() {
+        let devices: Vec<_> = devices.into_iter().filter(|d| d.is_recovery()).collect();
+        if devices.is_empty() {
+            let mut asked = ASKED.lock().unwrap_or_else(|e| e.into_inner());
+            if asked.is_some_and(|t| t.elapsed() < ASK_ANYWAY) {
+                return Ok(Vec::new());
+            }
+            *asked = Some(Instant::now());
+        }
+        ecids.extend(devices.into_iter().filter_map(|d| d.ecid));
+    }
+    let _lock = shared()?;
+    let ask = |args: &[&str]| -> Result<Option<Device>> {
+        let out = exec("irecovery", args, Duration::from_secs(10))?;
+        Ok(out.ok().then(|| parse_recovery(&out.stdout)).flatten())
     };
-    let info = parse_kv(&out);
-    let Some(mode) = info.get("MODE") else {
-        return Ok(None);
-    };
-    let mode = match mode.to_ascii_lowercase().as_str() {
-        "recovery" => Mode::Recovery,
-        "dfu" => Mode::Dfu,
-        other => Mode::Other(other.to_string()),
-    };
-    Ok(Some(Device {
-        mode,
-        udid: String::new(),
-        ecid: info.get("ECID").cloned().unwrap_or_default(),
-        product: info.get("PRODUCT").cloned().unwrap_or_else(|| "?".into()),
-        name: info.get("NAME").cloned().unwrap_or_else(|| "-".into()),
-        version: None,
-        build: None,
-        serial: info.get("SRNM").cloned(),
-        battery: None,
-        capacity: None,
-    }))
+    let mut found = Vec::new();
+    // irecovery talks to one device at a time, it has to be told which one
+    if ecids.len() > 1 {
+        for ecid in &ecids {
+            found.extend(ask(&["-i", ecid, "-q"])?);
+        }
+    }
+    if found.is_empty() {
+        found.extend(ask(&["-q"])?);
+    }
+    Ok(found)
 }
 
+fn parse_recovery(text: &str) -> Option<Device> {
+    let info = parse_kv(text);
+    let value = |key: &str| {
+        info.get(key)
+            .filter(|v| !v.is_empty() && *v != "N/A")
+            .cloned()
+    };
+    let mode = value("MODE")?;
+    let mode = match mode.to_ascii_lowercase().as_str() {
+        "recovery" => Mode::Recovery,
+        // also "DFU via Debug USB (KIS)"
+        m if m.starts_with("dfu") => Mode::Dfu,
+        _ => Mode::Other(mode),
+    };
+    Some(Device {
+        mode,
+        udid: String::new(),
+        ecid: value("ECID").unwrap_or_default(),
+        product: value("PRODUCT").unwrap_or_else(|| "?".into()),
+        name: value("NAME").unwrap_or_else(|| "-".into()),
+        version: None,
+        build: None,
+        serial: value("SRNM"),
+        battery: None,
+        capacity: None,
+        trusted: Some(true),
+    })
+}
+
+/// All devices with their details. Takes a few seconds; the window looks for
+/// devices in both modes on its own.
 pub fn all_devices() -> Result<Vec<Device>> {
-    let _lock = shared();
-    // both probes can take a moment, run them side by side
-    let recovery = std::thread::spawn(recovery_device);
-    let mut devs = normal_devices()?;
-    if let Ok(found) = recovery.join() {
-        devs.extend(found?);
+    let recovery = std::thread::spawn(recovery_devices);
+    let mut devices = normal_devices()?;
+    let start = Instant::now();
+    let pending = || {
+        details()
+            .iter()
+            .flat_map(HashMap::values)
+            .any(|c| c.pending)
+    };
+    while pending() && start.elapsed() < Duration::from_secs(20) {
+        std::thread::sleep(Duration::from_millis(50));
     }
-    Ok(devs)
+    if let Some(known) = details().as_ref() {
+        for dev in &mut devices {
+            if let Some(cached) = known.get(&dev.udid) {
+                *dev = cached.device.clone();
+            }
+        }
+    }
+    for dev in recovery.join().unwrap_or(Ok(Vec::new()))? {
+        // a device that just changes its mode can be in both lists
+        if !devices.iter().any(|d| d.is(&dev)) {
+            devices.push(dev);
+        }
+    }
+    Ok(devices)
+}
+
+/// Why a device that is plugged in is not among the `found` ones. `None` if
+/// all are there or the system can't tell.
+pub fn connection_problem(found: &[Device]) -> Option<String> {
+    diagnose_usb(&usb::apple_devices()?, found, cfg!(windows)).map(String::from)
+}
+
+fn diagnose_usb(
+    plugged: &[usb::UsbDevice],
+    found: &[Device],
+    windows: bool,
+) -> Option<&'static str> {
+    let recovery: Vec<_> = plugged.iter().filter(|d| d.is_recovery()).collect();
+    let normal = plugged.iter().filter(|d| d.is_normal()).count();
+    let found_normal = found.iter().filter(|d| d.mode == Mode::Normal).count();
+    if recovery.len() > found.len() - found_normal {
+        let usable = recovery.iter().all(|d| d.usable);
+        return Some(match (windows, usable) {
+            (true, true) => tr("A device in recovery or DFU mode is connected, but another program is using it. Close iTunes and the Apple Devices app, then disconnect the device and connect it again."),
+            (true, false) => tr("A device in recovery or DFU mode is connected, but Windows has no working driver for it. Install the Apple drivers (Toolbox), then disconnect the device and connect it again."),
+            (false, true) => tr("A device in recovery or DFU mode is connected, but it does not answer. Disconnect it and connect it again, or restart it with its buttons."),
+            (false, false) => tr("A device in recovery or DFU mode is connected, but Obsidia may not access it. Add your user to the group \"plugdev\", sign in again and reconnect the device."),
+        });
+    }
+    if normal <= found_normal {
+        return None;
+    }
+    Some(if windows {
+        tr("An iPhone or iPad is connected, but the Apple driver does not report it. Install the Apple drivers (Toolbox) or restart the computer.")
+    } else {
+        tr("An iPhone or iPad is connected, but the service usbmuxd does not report it. Restart it with: sudo systemctl restart usbmuxd")
+    })
 }
 
 pub fn no_device_hint() -> &'static str {
@@ -529,113 +985,53 @@ pub fn no_device_hint() -> &'static str {
 }
 
 pub fn enter_recovery(dev: &Device) -> Result<()> {
-    let _lock = exclusive();
-    run("ideviceenterrecovery", &[&dev.udid])?
-        .ok_or_else(|| anyhow!("ideviceenterrecovery failed"))?;
+    let _lock = exclusive()?;
+    let out = exec(
+        "ideviceenterrecovery",
+        &[&dev.udid],
+        Duration::from_secs(60),
+    )?;
+    if !out.ok() {
+        bail!("{}", out.reason());
+    }
     Ok(())
 }
 
-pub fn exit_recovery() -> Result<()> {
-    let _lock = exclusive();
-    run("irecovery", &["-n"])?.ok_or_else(|| anyhow!("irecovery -n failed"))?;
+/// Restarts a device from recovery mode. The ECID makes sure that it is this
+/// one, if several are connected.
+pub fn exit_recovery(dev: &Device) -> Result<()> {
+    if dev.mode == Mode::Dfu {
+        bail!(tr(
+            "A device in DFU mode does not react to commands. Restart it with its buttons, see Recovery & DFU."
+        ));
+    }
+    let _lock = exclusive()?;
+    let out = irecovery(&dev.ecid, "-n")?;
+    if !out.ok() {
+        bail!("{}", out.reason());
+    }
     Ok(())
+}
+
+/// USB reset of a device in recovery / DFU mode.
+pub fn reset_recovery_usb(ecid: &str) {
+    if let Ok(_lock) = exclusive() {
+        let _ = irecovery(ecid, "-r");
+    }
+}
+
+fn irecovery(ecid: &str, action: &str) -> Result<Output> {
+    let mut args = Vec::new();
+    if parse_ecid(ecid).is_some() {
+        args.extend(["-i", ecid]);
+    }
+    args.push(action);
+    exec("irecovery", &args, Duration::from_secs(15))
 }
 
 /// Default backup directory for a device.
 pub fn default_backup_dir() -> PathBuf {
     crate::firmware::data_dir().join("Backups")
-}
-
-/// Command that creates a backup of `dev` into `dir`.
-pub fn backup_cmd(dev: &Device, dir: &Path) -> Result<Command> {
-    std::fs::create_dir_all(dir)?;
-    let mut cmd = tool_cmd("idevicebackup2")?;
-    cmd.args(["-u", &dev.udid, "backup"]).arg(dir);
-    Ok(cmd)
-}
-
-/// Command that flashes `ipsw` onto `dev`. `erase` = full restore, else update.
-pub fn restore_cmd(dev: &Device, ipsw: &Path, erase: bool, debug: bool) -> Result<Command> {
-    let mut cmd = tool_cmd("idevicerestore")?;
-    if erase {
-        cmd.arg("-e");
-    }
-    if !dev.ecid.is_empty() {
-        cmd.args(["-i", &dev.ecid]);
-    } else if !dev.udid.is_empty() {
-        cmd.args(["-u", &dev.udid]);
-    }
-    if debug {
-        cmd.arg("-d");
-    }
-    cmd.arg(ipsw);
-    // idevicerestore writes its own detailed log (restore_<ecid>_<time>.log)
-    // into the working directory, which must be writable.
-    if let Ok(dir) = crate::firmware::logs_dir() {
-        cmd.current_dir(dir);
-    }
-    Ok(cmd)
-}
-
-/// Run a command, streaming every output line (stdout + stderr) to `on_line`.
-/// Lines are split on `\n` and `\r` so that progress updates arrive live.
-pub fn run_streaming(
-    mut cmd: Command,
-    on_line: impl Fn(String) + Send + Sync + 'static,
-) -> Result<()> {
-    use std::io::Read;
-    use std::sync::Arc;
-
-    let program = Path::new(cmd.get_program())
-        .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let mut child = cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| spawn_error(&program, e))?;
-
-    let on_line = Arc::new(on_line);
-    let mut readers = Vec::new();
-    let streams: Vec<Box<dyn Read + Send>> = vec![
-        Box::new(child.stdout.take().unwrap()),
-        Box::new(child.stderr.take().unwrap()),
-    ];
-    for mut stream in streams {
-        let cb = Arc::clone(&on_line);
-        readers.push(std::thread::spawn(move || {
-            let mut buf = [0u8; 4096];
-            let mut line = Vec::new();
-            while let Ok(n) = stream.read(&mut buf) {
-                if n == 0 {
-                    break;
-                }
-                for &b in &buf[..n] {
-                    if b == b'\n' || b == b'\r' {
-                        if !line.is_empty() {
-                            cb(String::from_utf8_lossy(&line).into_owned());
-                            line.clear();
-                        }
-                    } else {
-                        line.push(b);
-                    }
-                }
-            }
-            if !line.is_empty() {
-                cb(String::from_utf8_lossy(&line).into_owned());
-            }
-        }));
-    }
-    let status = child.wait()?;
-    for r in readers {
-        let _ = r.join();
-    }
-    if !status.success() {
-        anyhow::bail!("process exited with {status}");
-    }
-    Ok(())
 }
 
 /// ECIDs come as decimal (lockdown) or hex (recovery / DFU); compare the value.
@@ -654,22 +1050,42 @@ pub fn same_device(a: &Device, ecid: &str) -> bool {
     }
 }
 
-/// Wait until the device with `ecid` shows up again (any mode).
-pub fn wait_for_device(ecid: &str, timeout: std::time::Duration) -> Option<Device> {
-    let start = std::time::Instant::now();
+/// Waits until the device with `ecid` shows up again, in any mode.
+pub fn wait_for_device(
+    ecid: &str,
+    timeout: Duration,
+    cancel: &AtomicBool,
+) -> Result<Option<Device>> {
+    use std::sync::mpsc::channel;
+
+    let start = Instant::now();
     while start.elapsed() < timeout {
-        if let Ok(devs) = all_devices() {
-            if let Some(d) = devs.into_iter().find(|d| same_device(d, ecid)) {
-                return Some(d);
+        // whichever way finds it first
+        let (tx, rx) = channel();
+        let other = tx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(normal_devices().unwrap_or_default());
+        });
+        std::thread::spawn(move || {
+            let _ = other.send(recovery_devices().unwrap_or_default());
+        });
+        loop {
+            download::check(cancel)?;
+            match rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(devices) => {
+                    if let Some(d) = devices.into_iter().find(|d| same_device(d, ecid)) {
+                        return Ok(Some(d));
+                    }
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
             }
         }
-        std::thread::sleep(std::time::Duration::from_secs(2));
+        download::pause(Duration::from_secs(1), cancel)?;
     }
-    None
+    Ok(None)
 }
 
-/// Windows only: is the Apple Mobile Device Service running? `None` if
-/// unknown or not applicable.
 /// State of Apple's "Apple Mobile Device Service" on Windows. It comes with
 /// the Apple Devices app, iTunes or the Apple Mobile Device Support package;
 /// without it no device in normal mode can be seen.
@@ -680,86 +1096,48 @@ pub enum ServiceState {
     Running,
 }
 
+/// `None` if unknown or not applicable.
 pub fn apple_service_state() -> Option<ServiceState> {
     if !cfg!(windows) {
         return None;
     }
-    #[allow(unused_mut)]
-    let mut cmd = Command::new("sc");
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
-    }
-    let out = cmd
-        .args(["query", "Apple Mobile Device Service"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
+    let mut cmd = system::command("sc");
+    cmd.args(["query", "Apple Mobile Device Service"]);
+    let out = exec_cmd(cmd, "sc", Duration::from_secs(10)).ok()?;
     // 1060: the service does not exist
-    if out.status.code() == Some(1060) {
+    if out.code == Some(1060) {
         return Some(ServiceState::Missing);
     }
-    if !out.status.success() {
+    if !out.ok() {
         return None;
     }
-    let text = String::from_utf8_lossy(&out.stdout);
-    Some(if text.contains("RUNNING") {
+    Some(if out.stdout.contains("RUNNING") {
         ServiceState::Running
     } else {
         ServiceState::Stopped
     })
 }
 
-pub fn apple_service_running() -> Option<bool> {
+/// Apple apps that grab a device in recovery mode for their own restore
+/// dialog (Windows), which blocks uploads from idevicerestore.
+pub fn blocking_apple_apps() -> Vec<&'static str> {
     if !cfg!(windows) {
-        return None;
+        return Vec::new();
     }
-    #[allow(unused_mut)]
-    let mut cmd = Command::new("sc");
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
+    let mut cmd = system::command("tasklist");
+    cmd.args(["/FO", "CSV", "/NH"]);
+    let Ok(out) = exec_cmd(cmd, "tasklist", Duration::from_secs(20)) else {
+        return Vec::new();
+    };
+    let list = out.stdout.to_lowercase();
+    let mut apps = Vec::new();
+    if list.contains("\"appledevices.exe\"") {
+        apps.push("Apple Devices");
     }
-    let out = cmd
-        .args(["query", "Apple Mobile Device Service"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    let text = String::from_utf8_lossy(&out.stdout);
-    if !out.status.success() {
-        return Some(false);
+    if list.contains("\"itunes.exe\"") {
+        apps.push("iTunes");
     }
-    Some(text.contains("RUNNING"))
-}
-
-/// Keeps the computer from going to sleep while alive.
-pub struct KeepAwake;
-
-impl KeepAwake {
-    pub fn new() -> Self {
-        #[cfg(windows)]
-        unsafe {
-            use windows_sys::Win32::System::Power::{
-                SetThreadExecutionState, ES_CONTINUOUS, ES_SYSTEM_REQUIRED,
-            };
-            SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED);
-        }
-        KeepAwake
-    }
-}
-
-impl Drop for KeepAwake {
-    fn drop(&mut self) {
-        #[cfg(windows)]
-        unsafe {
-            use windows_sys::Win32::System::Power::{SetThreadExecutionState, ES_CONTINUOUS};
-            SetThreadExecutionState(ES_CONTINUOUS);
-        }
-    }
+    apps
 }
 
 #[cfg(test)]
@@ -776,41 +1154,170 @@ mod tests {
         );
         assert_eq!(parse_ecid(""), None);
     }
-}
 
-/// Apple apps that grab a device in recovery mode for their own restore
-/// dialog (Windows), which blocks uploads from idevicerestore.
-pub fn blocking_apple_apps() -> Vec<&'static str> {
-    if !cfg!(windows) {
-        return Vec::new();
+    fn normal() -> Device {
+        let info = parse_kv(
+            "UniqueChipID: 5375606879813662\nProductType: iPhone15,2\n\
+             DeviceName: Anna\nSerialNumber: F2LXK1ABCD",
+        );
+        device_from_info("00008120-001319160286001E", &info)
     }
-    #[allow(unused_mut)]
-    let mut cmd = Command::new("tasklist");
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
-    }
-    let Ok(out) = cmd
-        .args(["/FO", "CSV", "/NH"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-    else {
-        return Vec::new();
-    };
-    let list = String::from_utf8_lossy(&out.stdout).to_lowercase();
-    let mut apps = Vec::new();
-    if list.contains("\"appledevices.exe\"") {
-        apps.push("the Apple Devices app");
-    }
-    if list.contains("\"itunes.exe\"") {
-        apps.push("iTunes");
-    }
-    apps
-}
 
-/// USB reset of a device in recovery / DFU mode.
-pub fn reset_recovery_usb() {
-    let _ = run_with_timeout("irecovery", &["-r"], Duration::from_secs(10));
+    const RECOVERY: &str = "CPID: 0x8120\nECID: 0x001319160286001e\nSRNM: N/A\n\
+                            MODE: Recovery\nPRODUCT: iPhone15,2\nNAME: iPhone 14 Pro\n";
+
+    #[test]
+    fn recognises_a_device_in_every_mode() {
+        let recovery = parse_recovery(RECOVERY).unwrap();
+        assert_eq!(recovery.mode, Mode::Recovery);
+        assert_eq!(recovery.serial, None);
+        assert!(normal().is(&recovery) && recovery.is(&normal()));
+        assert!(!recovery.is(&Device {
+            ecid: "0x001319160286001F".into(),
+            ..recovery.clone()
+        }));
+        // the ECID is known even if the device refuses to tell it
+        let silent = device_from_info("00008120-001319160286001E", &HashMap::new());
+        assert!(silent.is(&recovery));
+        let old = device_from_info("8a3f5e1b2c4d6e7f8091a2b3c4d5e6f708192a3b", &HashMap::new());
+        assert_eq!(old.ecid, "");
+        assert!(!old.is(&recovery) && old.is(&old));
+
+        let dfu = RECOVERY.replace("Recovery", "DFU via Debug USB (KIS)");
+        assert_eq!(parse_recovery(&dfu).unwrap().mode, Mode::Dfu);
+        assert!(parse_recovery("ERROR: Unable to connect to device").is_none());
+    }
+
+    #[test]
+    fn tells_why_a_device_is_missing() {
+        let plugged = |product_id, usable| usb::UsbDevice {
+            product_id,
+            ecid: None,
+            usable,
+        };
+        let recovery = parse_recovery(RECOVERY).unwrap();
+        let check = |plugged: &[usb::UsbDevice], found: &[Device]| {
+            [true, false].map(|windows| diagnose_usb(plugged, found, windows))
+        };
+        assert_eq!(check(&[], &[]), [None, None]);
+        assert_eq!(check(&[plugged(0x12a8, true)], &[normal()]), [None, None]);
+        assert_eq!(
+            check(&[plugged(0x1281, false)], std::slice::from_ref(&recovery)),
+            [None, None]
+        );
+        // an Apple keyboard is not an iPhone
+        assert_eq!(check(&[plugged(0x024f, true)], &[]), [None, None]);
+
+        let [windows, linux] = check(&[plugged(0x12a8, true)], &[]);
+        assert!(windows.unwrap().contains("Apple driver"));
+        assert!(linux.unwrap().contains("usbmuxd"));
+        let [windows, linux] = check(&[plugged(0x1281, false)], &[normal()]);
+        assert!(windows.unwrap().contains("no working driver"));
+        assert!(linux.unwrap().contains("plugdev"));
+        // one of two is missing
+        let two = [plugged(0x1281, true), plugged(0x1227, true)];
+        assert!(check(&two, &[recovery])[0]
+            .unwrap()
+            .contains("another program"));
+    }
+
+    #[test]
+    fn labels_are_unmistakable() {
+        assert_eq!(normal().label(), "iPhone \"Anna\" (F2LXK1ABCD)");
+        assert_eq!(
+            parse_recovery(RECOVERY).unwrap().label(),
+            "iPhone 14 Pro (0x001319160286001e)"
+        );
+    }
+
+    #[test]
+    fn finds_a_device_by_any_of_its_numbers() {
+        for id in [
+            "00008120-001319160286001E",
+            "00008120-001319160286001e",
+            "f2lxk1abcd",
+            "5375606879813662",
+            "0x1319160286001E",
+            "1319160286001e",
+        ] {
+            assert!(normal().is_called(id), "{id}");
+        }
+        for id in ["", "0", "F2LXK1ABC", "0x1319160286001F"] {
+            assert!(!normal().is_called(id), "{id}");
+        }
+    }
+
+    #[test]
+    fn explains_common_errors() {
+        let out = |stderr: &str| Output {
+            code: Some(255),
+            stderr: stderr.into(),
+            ..Default::default()
+        };
+        let reason =
+            out("ERROR: Could not connect to lockdownd: Pairing dialog response pending (-19)\n")
+                .reason();
+        assert!(
+            reason.starts_with("Unlock the device and confirm"),
+            "{reason}"
+        );
+        assert_eq!(out("ERROR: Something new\n").reason(), "Something new");
+        assert_eq!(out("").reason(), "The tool ended with exit code 255.");
+        let late = Output {
+            timed_out: true,
+            ..Default::default()
+        };
+        assert_eq!(late.reason(), "The device does not answer.");
+    }
+
+    #[cfg(unix)]
+    fn shell(script: &str) -> Command {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", script]);
+        cmd
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn stops_tools_that_hang() {
+        let start = Instant::now();
+        let out = exec_cmd(
+            shell("echo one; sleep 30"),
+            "sh",
+            Duration::from_millis(300),
+        )
+        .unwrap();
+        assert!(start.elapsed() < Duration::from_secs(5));
+        assert!(out.timed_out && !out.ok());
+        assert_eq!(out.stdout, "one\n");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_broken_installation_is_not_an_empty_list() {
+        let script = "echo 'idevice_id: error while loading shared libraries: libplist-2.0.so.4: \
+                      cannot open shared object file' >&2; exit 127";
+        let error = exec_cmd(shell(script), "idevice_id", Duration::from_secs(5)).unwrap_err();
+        assert!(error.to_string().contains("libplist-2.0.so.4"), "{error}");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn cancel_ends_a_long_operation() {
+        use std::sync::Arc;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let (stop, seen) = (cancel.clone(), lines.clone());
+        let start = Instant::now();
+        // like idevicerestore, the script cleans up when it is told to stop
+        let script =
+            "trap 'echo cleaned up; exit 0' TERM; echo working; while true; do sleep 0.05; done";
+        let result = run_streaming(shell(script), Stdio::null(), &cancel, move |line| {
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            seen.lock().unwrap().push(line);
+        });
+        assert!(download::is_cancelled(&result.unwrap_err()));
+        assert!(start.elapsed() < Duration::from_secs(5));
+        assert_eq!(*lines.lock().unwrap(), ["working", "cleaned up"]);
+    }
 }

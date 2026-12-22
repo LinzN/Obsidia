@@ -5,10 +5,14 @@
 //! (`ideviceinfo`). Both need a paired ("trusted") device.
 
 use crate::device::{self, Device};
+use crate::download::write_error;
+use crate::i18n::tr;
+use crate::{clock, firmware};
 use anyhow::{bail, Result};
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::PathBuf;
+use std::time::Duration;
 
 #[derive(Debug, Clone, Default)]
 pub struct Battery {
@@ -46,11 +50,16 @@ pub struct Report {
 
 /// Reads all values. Takes a few seconds.
 pub fn read(dev: &Device) -> Result<Report> {
-    let _lock = device::shared();
-    let info = device::run("ideviceinfo", &["-u", &dev.udid])?.unwrap_or_default();
-    let info = device::parse_kv(&info);
+    let _lock = device::shared()?;
+    let out = device::exec("ideviceinfo", &["-u", &dev.udid], Duration::from_secs(15))?;
+    let info = device::parse_kv(&out.stdout);
     if !info.contains_key("ProductType") {
-        bail!("The device did not answer. Unlock it and confirm \"Trust this computer\".");
+        if out.lines().next().is_some() {
+            bail!(out.reason());
+        }
+        bail!(tr(
+            "The device did not answer. Unlock it and confirm \"Trust this computer\"."
+        ));
     }
     let disk = device::run(
         "ideviceinfo",
@@ -198,7 +207,7 @@ pub fn report_text(dev: &Device, model: &str, report: &Report) -> String {
     let mut s = String::new();
     let _ = writeln!(s, "Obsidia device report");
     let _ = writeln!(s, "=====================");
-    let _ = writeln!(s, "Created: {}", now());
+    let _ = writeln!(s, "Created: {}", clock::now());
     let _ = writeln!(s);
     let _ = writeln!(s, "Device:            {model} ({})", dev.product);
     if let Some(v) = &dev.version {
@@ -260,75 +269,31 @@ pub fn report_text(dev: &Device, model: &str, report: &Report) -> String {
 /// Writes the report to `Documents/Obsidia/Reports`.
 pub fn save_report(dev: &Device, model: &str, report: &Report) -> Result<PathBuf> {
     let dir = crate::firmware::data_dir().join("Reports");
-    std::fs::create_dir_all(&dir)?;
-    let id = dev.serial.clone().unwrap_or_else(|| dev.udid.clone());
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let path = dir.join(format!("{id}-{stamp}.txt"));
-    std::fs::write(&path, report_text(dev, model, report))?;
+    let id = firmware::plain(dev.serial.as_deref().unwrap_or(&dev.udid));
+    let path = dir.join(format!("{id}-{}.txt", clock::stamp()));
+    std::fs::create_dir_all(&dir)
+        .and_then(|()| std::fs::write(&path, report_text(dev, model, report)))
+        .map_err(|e| write_error(e, &path))?;
     Ok(path)
 }
 
-fn now() -> String {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-    // civil date from days since 1970-01-01 (UTC)
-    let days = secs.div_euclid(86_400);
-    let rem = secs.rem_euclid(86_400);
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = yoe + era * 400 + i64::from(m <= 2);
-    format!(
-        "{y:04}-{m:02}-{d:02} {:02}:{:02} UTC",
-        rem / 3600,
-        rem % 3600 / 60
-    )
-}
-
 pub fn restart(udid: &str) -> Result<()> {
-    let _lock = device::shared();
-    let (ok, out) = device::run_full(
-        "idevicediagnostics",
-        &["-u", udid, "restart"],
-        std::time::Duration::from_secs(30),
-    )?;
-    if !ok {
-        bail!(
-            "{}",
-            out.lines()
-                .find(|l| !l.trim().is_empty())
-                .unwrap_or("failed")
-                .trim()
-        );
-    }
-    Ok(())
+    command(udid, "restart")
 }
 
 pub fn shutdown(udid: &str) -> Result<()> {
-    let _lock = device::shared();
-    let (ok, out) = device::run_full(
+    command(udid, "shutdown")
+}
+
+fn command(udid: &str, action: &str) -> Result<()> {
+    let _lock = device::exclusive()?;
+    let out = device::exec(
         "idevicediagnostics",
-        &["-u", udid, "shutdown"],
-        std::time::Duration::from_secs(30),
+        &["-u", udid, action],
+        Duration::from_secs(30),
     )?;
-    if !ok {
-        bail!(
-            "{}",
-            out.lines()
-                .find(|l| !l.trim().is_empty())
-                .unwrap_or("failed")
-                .trim()
-        );
+    if !out.ok() {
+        bail!(out.reason());
     }
     Ok(())
 }

@@ -9,6 +9,8 @@ use std::sync::Mutex;
 
 /// Lines kept in the console.
 const CONSOLE_LIMIT: usize = 5000;
+const INCOMPLETE: &str =
+    "The backup is incomplete and can't be restored. Back up again to complete it.";
 
 #[derive(PartialEq, Clone, Copy)]
 pub(super) enum DevicePage {
@@ -24,12 +26,16 @@ pub(super) struct AppsState {
     pub loading: bool,
 }
 
+/// The dialogs belong to the device they were opened for, not to the one that
+/// happens to be selected when they are confirmed.
 pub(super) struct RestoreDialog {
+    pub target: Device,
     pub backup: BackupInfo,
     pub password: String,
 }
 
 pub(super) struct EncryptionDialog {
+    pub device: Device,
     pub enable: bool,
     pub password: String,
     pub repeat: String,
@@ -39,6 +45,9 @@ pub(super) struct Console {
     pub device_key: String,
     pub log: Option<media::SysLog>,
     pub lines: Arc<Mutex<VecDeque<String>>>,
+    /// Set when the log stopped by itself, with the reason.
+    pub ended: Arc<Mutex<Option<String>>>,
+    pub stopped: Option<String>,
     pub filter: String,
     pub paused: Option<Vec<String>>,
 }
@@ -78,8 +87,18 @@ impl App {
     }
 
     /// Selected device if it runs normally, otherwise shows a hint.
-    fn normal_device(&self, ui: &mut egui::Ui) -> Option<Device> {
+    fn normal_device(&mut self, ui: &mut egui::Ui) -> Option<Device> {
         match self.device() {
+            Some(d) if d.is_locked() => {
+                empty_state(
+                    ui,
+                    "\u{e2fe}",
+                    tr("Device is locked"),
+                    tr("Unlock the device and confirm \"Trust this computer\"."),
+                    None,
+                );
+                None
+            }
             Some(d) if d.mode == Mode::Normal => Some(d.clone()),
             Some(_) => {
                 empty_state(
@@ -92,16 +111,7 @@ impl App {
                 None
             }
             None => {
-                empty_state(
-                    ui,
-                    "\u{e1e0}",
-                    tr("No device connected"),
-                    &trf(
-                        "Connect an iPhone or iPad via USB and {}.",
-                        &[&tr(device::no_device_hint())],
-                    ),
-                    self.scan_error.as_deref(),
-                );
+                self.no_device_state(ui);
                 None
             }
         }
@@ -114,9 +124,21 @@ impl App {
             return;
         }
         self.backups_loading = true;
-        self.spawn(|out| {
-            let list = backup::list(&device::default_backup_dir());
+        let dir = self.backup_dir();
+        self.spawn(move |out| {
+            let list = answered(|| Ok(backup::list(&dir))).unwrap_or_default();
             out.send(Msg::Backups(list));
+        });
+    }
+
+    /// Asks the device whether it encrypts its backups.
+    fn check_encryption(&mut self, dev: &Device) {
+        let key = dev.key().to_string();
+        self.encryption.insert(key.clone(), Answer::Asking);
+        let dev = dev.clone();
+        self.spawn(move |out| {
+            let state = answered(|| Ok(backup::encryption_enabled(&dev))).unwrap_or(None);
+            out.send(Msg::Encryption(key, state.into()));
         });
     }
 
@@ -129,7 +151,10 @@ impl App {
         if self.backups.is_none() && !self.backups_loading {
             self.load_backups();
         }
-        let dev = self.device().filter(|d| d.mode == Mode::Normal).cloned();
+        let dev = self
+            .device()
+            .filter(|d| d.mode == Mode::Normal && !d.is_locked())
+            .cloned();
         let busy = self.busy();
 
         ui.horizontal(|ui| {
@@ -150,9 +175,7 @@ impl App {
                 }
             }
             if ui.button(tr("\u{e256}  Open folder")).clicked() {
-                let dir = device::default_backup_dir();
-                let _ = std::fs::create_dir_all(&dir);
-                open_path(&dir);
+                self.open_folder(&self.backup_dir());
             }
             if ui
                 .add_enabled(
@@ -170,41 +193,48 @@ impl App {
 
         // backup encryption of the connected device
         if let Some(d) = &dev {
-            let key = d.key().to_string();
-            if !self.encryption.contains_key(&key) {
-                self.encryption.insert(key.clone(), None);
-                let d2 = d.clone();
-                self.spawn(move |out| {
-                    out.send(Msg::Encryption(key, backup::encryption_enabled(&d2)));
-                });
+            if !busy && !self.encryption.contains_key(d.key()) {
+                self.check_encryption(d);
             }
+            let answer = self.encryption.get(d.key()).copied();
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                match self.encryption.get(d.key()).copied().flatten() {
-                    Some(true) => {
+                match answer {
+                    Some(Answer::Yes) => {
                         ui.label(RichText::new(tr("\u{e2fe}  Backups of this device are encrypted")).color(GREEN));
                         if ui.add_enabled(!busy, egui::Button::new(tr("Turn off"))).clicked() {
                             self.enc_dialog = Some(EncryptionDialog {
+                                device: d.clone(),
                                 enable: false,
                                 password: String::new(),
                                 repeat: String::new(),
                             });
                         }
                     }
-                    Some(false) => {
+                    Some(Answer::No) => {
                         ui.label(
                             RichText::new(tr("Backups are not encrypted - passwords, Health and Wi-Fi data are left out."))
                                 .weak(),
                         );
                         if ui.add_enabled(!busy, egui::Button::new(tr("Encrypt backups"))).clicked() {
                             self.enc_dialog = Some(EncryptionDialog {
+                                device: d.clone(),
                                 enable: true,
                                 password: String::new(),
                                 repeat: String::new(),
                             });
                         }
                     }
-                    None => {
+                    Some(Answer::Unknown) => {
+                        ui.label(
+                            RichText::new(tr("The device did not tell whether its backups are encrypted."))
+                                .color(ORANGE),
+                        );
+                        if ui.add_enabled(!busy, egui::Button::new(tr("Try again"))).clicked() {
+                            self.check_encryption(d);
+                        }
+                    }
+                    Some(Answer::Asking) | None => {
                         ui.label(RichText::new(tr("Checking backup encryption ...")).weak());
                     }
                 }
@@ -224,10 +254,7 @@ impl App {
                 ui,
                 "\u{e248}",
                 tr("No backups yet"),
-                &trf(
-                    "Backups are stored in {}.",
-                    &[&device::default_backup_dir().display()],
-                ),
+                &trf("Backups are stored in {}.", &[&self.backup_dir().display()]),
                 None,
             );
             return;
@@ -235,6 +262,7 @@ impl App {
 
         let mut restore = None;
         let mut delete = None;
+        let mut show = None;
         TableBuilder::new(ui)
             .striped(true)
             .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
@@ -244,7 +272,7 @@ impl App {
             .column(Column::auto().at_least(80.0))
             .column(Column::auto().at_least(220.0))
             .header(26.0, |mut h| {
-                for t in [tr("Device"), "iOS", tr("Date (UTC)"), tr("Size"), ""] {
+                for t in [tr("Device"), "iOS", tr("Date"), tr("Size"), ""] {
                     h.col(|ui| table_header(ui, t));
                 }
             })
@@ -268,19 +296,32 @@ impl App {
                         ui.label(&b.version);
                     });
                     row.col(|ui| {
-                        ui.label(&b.date);
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 1.0;
+                            ui.add_space(if b.complete { 16.0 } else { 7.0 });
+                            ui.label(&b.date);
+                            if !b.complete {
+                                ui.label(RichText::new(tr("Incomplete")).small().color(ORANGE))
+                                    .on_hover_text(tr(INCOMPLETE));
+                            }
+                        });
                     });
                     row.col(|ui| {
                         ui.label(HumanBytes(b.size).to_string());
                     });
                     row.col(|ui| {
                         ui.horizontal(|ui| {
+                            let hint = if b.complete {
+                                tr("Connect the target device")
+                            } else {
+                                tr(INCOMPLETE)
+                            };
                             if ui
                                 .add_enabled(
-                                    dev.is_some() && !busy,
+                                    dev.is_some() && b.complete && !busy,
                                     egui::Button::new(tr("\u{e08a}  Restore")),
                                 )
-                                .on_disabled_hover_text(tr("Connect the target device"))
+                                .on_disabled_hover_text(hint)
                                 .clicked()
                             {
                                 restore = Some(b.clone());
@@ -290,7 +331,7 @@ impl App {
                                 .on_hover_text(tr("Show in folder"))
                                 .clicked()
                             {
-                                open_path(&b.dir);
+                                show = Some(b.dir.clone());
                             }
                             if ui
                                 .add_enabled(!busy, egui::Button::new("\u{e4a6}"))
@@ -303,8 +344,12 @@ impl App {
                     });
                 });
             });
-        if let Some(b) = restore {
+        if let Some(dir) = show {
+            self.open_folder(&dir);
+        }
+        if let (Some(b), Some(target)) = (restore, dev) {
             self.backup_restore = Some(RestoreDialog {
+                target,
                 backup: b,
                 password: String::new(),
             });
@@ -315,183 +360,193 @@ impl App {
     }
 
     pub(super) fn backup_dialogs(&mut self, ctx: &egui::Context) {
-        // restore
-        let mut start = None;
-        let mut close = false;
-        if let Some(dlg) = &mut self.backup_restore {
-            let target = self
-                .devices
-                .iter()
-                .find(|d| Some(d.key()) == self.selected_device.as_deref())
-                .cloned();
-            egui::Modal::new(egui::Id::unique("backup_restore"))
-                .backdrop_color(Color32::from_black_alpha(140))
-                .frame(theme::surface_frame(Surface::Raised).inner_margin(22))
-                .show(ctx, |ui| {
-                    ui.set_width(440.0);
-                    ui.heading(tr("Restore backup"));
-                    ui.add_space(8.0);
-                    ui.label(format!(
-                        "Backup of {} ({}, iOS {}) from {}",
-                        dlg.backup.device_name, dlg.backup.product, dlg.backup.version, dlg.backup.date
-                    ));
-                    if let Some(t) = &target {
-                        ui.label(format!(
-                            "Target: {} {} {}",
-                            t.kind(),
-                            t.product,
-                            t.serial.clone().unwrap_or_default()
-                        ));
-                    }
-                    ui.add_space(8.0);
-                    ui.label(
-                        RichText::new(
-                            tr("\u{e4e0} Apps, data and settings on the device are replaced by the backup. Turn off \
-                             \"Find My\" on the device first. The device restarts when the restore is done."),
-                        )
-                        .color(ORANGE),
-                    );
-                    if dlg.backup.encrypted {
-                        ui.add_space(8.0);
-                        ui.label(tr("Backup password"));
-                        ui.add(egui::TextEdit::singleline(&mut dlg.password).password(true));
-                    }
-                    ui.add_space(14.0);
-                    ui.horizontal(|ui| {
-                        if ui.button(tr("Cancel")).clicked() {
-                            close = true;
-                        }
-                        let ok = target.is_some() && (!dlg.backup.encrypted || !dlg.password.is_empty());
-                        if ui
-                            .add_enabled(ok, theme::accent_button(tr("Restore"), DANGER, ok))
-                            .clicked()
-                        {
-                            start = target.clone().map(|t| (t, dlg.backup.clone(), dlg.password.clone()));
-                        }
-                    });
-                });
+        self.restore_dialog(ctx);
+        self.delete_backup_dialog(ctx);
+        self.encryption_dialog(ctx);
+    }
+
+    fn restore_dialog(&mut self, ctx: &egui::Context) {
+        let busy = self.busy();
+        let Some(dlg) = &mut self.backup_restore else {
+            return;
+        };
+        let connected = self
+            .devices
+            .find(&dlg.target)
+            .is_some_and(|d| d.mode == Mode::Normal);
+        let (mut close, mut start) = (false, false);
+        dialog(ctx, "backup_restore", 440.0, |ui| {
+            ui.heading(tr("Restore backup"));
+            ui.add_space(8.0);
+            let backup = &dlg.backup;
+            ui.label(trf(
+                "Backup of {} ({}, iOS {}) from {}",
+                &[
+                    &backup.device_name,
+                    &backup.product,
+                    &backup.version,
+                    &backup.date,
+                ],
+            ));
+            let serial = dlg.target.serial.as_deref().unwrap_or(&dlg.target.udid);
+            ui.label(
+                RichText::new(trf(
+                    "Target: {} ({}, {})",
+                    &[&dlg.target.label(), &dlg.target.product, &serial],
+                ))
+                .strong(),
+            );
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new(
+                    tr("\u{e4e0} Apps, data and settings on the device are replaced by the backup. Turn off \
+                     \"Find My\" on the device first. The device restarts when the restore is done."),
+                )
+                .color(ORANGE),
+            );
+            if dlg.backup.encrypted {
+                ui.add_space(8.0);
+                ui.label(tr("Backup password"));
+                ui.add(egui::TextEdit::singleline(&mut dlg.password).password(true));
+            }
+            if !connected {
+                ui.add_space(8.0);
+                ui.label(RichText::new(tr("This device is no longer connected.")).color(RED));
+            }
+            ui.add_space(14.0);
+            ui.horizontal(|ui| {
+                close = ui.button(tr("Cancel")).clicked();
+                let ok = connected && !busy && (!dlg.backup.encrypted || !dlg.password.is_empty());
+                let button = theme::accent_button(tr("Restore"), DANGER, ok);
+                start = ui.add_enabled(ok, button).clicked();
+            });
+        });
+        if !close && !start {
+            return;
         }
-        if close {
-            self.backup_restore = None;
-        }
-        if let Some((target, b, pw)) = start {
-            self.backup_restore = None;
-            self.start_job(JobKind::Other, tr("Restore backup"), move |out| {
-                let cmd =
-                    backup::restore_cmd(&target, &b, Some(&pw)).map_err(|e| format!("{e:#}"))?;
-                let _lock = device::exclusive();
-                let o = out.clone();
-                device::run_streaming(cmd, move |l| {
-                    if l.contains('%') {
-                        o.send(Msg::JobStatus(format!("Restoring backup ... {}", l.trim())));
-                    }
-                    o.send(Msg::Log(l));
-                })
-                .map_err(|e| format!("{e:#}"))?;
+        let Some(dlg) = self.backup_restore.take().filter(|_| start) else {
+            return;
+        };
+        self.start_job(
+            JobKind::Restore,
+            tr("Restore backup"),
+            move |cancel, report| {
+                report.status(trf(
+                    "Restoring the backup to {} ...",
+                    &[&dlg.target.label()],
+                ));
+                backup::restore(&dlg.target, &dlg.backup, &dlg.password, cancel, report)?;
                 Ok(tr("Backup restored - the device restarts now.").into())
+            },
+        );
+    }
+
+    fn delete_backup_dialog(&mut self, ctx: &egui::Context) {
+        let Some(b) = &self.confirm_delete_backup else {
+            return;
+        };
+        let (mut close, mut delete) = (false, false);
+        let busy = self.busy();
+        dialog(ctx, "backup_delete", 400.0, |ui| {
+            ui.heading(tr("Delete backup?"));
+            ui.add_space(8.0);
+            ui.label(trf(
+                "The backup of {} from {} ({}) is removed from this computer.",
+                &[&b.device_name, &b.date, &HumanBytes(b.size)],
+            ));
+            ui.add_space(14.0);
+            ui.horizontal(|ui| {
+                close = ui.button(tr("Cancel")).clicked();
+                let button = theme::accent_button(tr("Delete"), DANGER, !busy);
+                delete = ui.add_enabled(!busy, button).clicked();
+            });
+        });
+        if !close && !delete {
+            return;
+        }
+        if let Some(b) = self.confirm_delete_backup.take().filter(|_| delete) {
+            self.start_job(JobKind::Fixed, tr("Delete backup"), move |_, report| {
+                backup::delete(&b)?;
+                report.log(format!("Deleted {}", b.dir.display()));
+                Ok(trf("The backup of {} was deleted.", &[&b.device_name]))
             });
         }
+    }
 
-        // delete
-        let mut confirm = None;
-        if let Some(b) = &self.confirm_delete_backup {
-            egui::Modal::new(egui::Id::unique("backup_delete"))
-                .backdrop_color(Color32::from_black_alpha(140))
-                .frame(theme::surface_frame(Surface::Raised).inner_margin(22))
-                .show(ctx, |ui| {
-                    ui.set_width(400.0);
-                    ui.heading(tr("Delete backup?"));
-                    ui.add_space(8.0);
-                    ui.label(format!(
-                        "The backup of {} from {} ({}) is removed from this computer.",
-                        b.device_name,
-                        b.date,
-                        HumanBytes(b.size)
-                    ));
-                    ui.add_space(14.0);
-                    ui.horizontal(|ui| {
-                        if ui.button(tr("Cancel")).clicked() {
-                            confirm = Some(false);
-                        }
-                        if ui
-                            .add(theme::accent_button(tr("Delete"), DANGER, true))
-                            .clicked()
-                        {
-                            confirm = Some(true);
-                        }
-                    });
-                });
-        }
-        match confirm {
-            Some(true) => {
-                if let Some(b) = self.confirm_delete_backup.take() {
-                    match backup::delete(&b) {
-                        Ok(()) => self.log(format!("Deleted backup {}", b.dir.display())),
-                        Err(e) => {
-                            self.notice =
-                                Some((format!("Could not delete the backup: {e:#}"), true))
-                        }
-                    }
-                    self.load_backups();
+    fn encryption_dialog(&mut self, ctx: &egui::Context) {
+        let busy = self.busy();
+        let Some(dlg) = &mut self.enc_dialog else {
+            return;
+        };
+        let connected = self
+            .devices
+            .find(&dlg.device)
+            .is_some_and(|d| d.mode == Mode::Normal);
+        let (mut close, mut apply) = (false, false);
+        dialog(ctx, "backup_encryption", 420.0, |ui| {
+            ui.heading(if dlg.enable {
+                tr("Encrypt backups")
+            } else {
+                tr("Turn off encryption")
+            });
+            ui.label(RichText::new(dlg.device.label()).weak());
+            ui.add_space(8.0);
+            if dlg.enable {
+                ui.label(
+                    tr("Encrypted backups also contain saved passwords, Wi-Fi settings and Health data. \
+                     Without the password the backup cannot be restored."),
+                );
+                ui.add_space(8.0);
+                ui.label(tr("New password"));
+                ui.add(egui::TextEdit::singleline(&mut dlg.password).password(true));
+                ui.label(tr("Repeat password"));
+                ui.add(egui::TextEdit::singleline(&mut dlg.repeat).password(true));
+                if !dlg.repeat.is_empty() && dlg.password != dlg.repeat {
+                    ui.label(RichText::new(tr("The passwords are different.")).color(RED));
                 }
+            } else {
+                ui.label(tr(
+                    "Enter the current backup password. The device may ask for its passcode.",
+                ));
+                ui.add_space(8.0);
+                ui.add(egui::TextEdit::singleline(&mut dlg.password).password(true));
             }
-            Some(false) => self.confirm_delete_backup = None,
-            None => {}
+            if !connected {
+                ui.add_space(8.0);
+                ui.label(RichText::new(tr("This device is no longer connected.")).color(RED));
+            }
+            ui.add_space(14.0);
+            ui.horizontal(|ui| {
+                close = ui.button(tr("Cancel")).clicked();
+                let ok = connected
+                    && !busy
+                    && !dlg.password.is_empty()
+                    && (!dlg.enable || dlg.password == dlg.repeat);
+                let button = theme::accent_button(tr("Apply"), ACCENT, ok);
+                apply = ui.add_enabled(ok, button).clicked();
+            });
+        });
+        if !close && !apply {
+            return;
         }
-
-        // encryption
-        let mut apply = None;
-        let mut close = false;
-        if let Some(dlg) = &mut self.enc_dialog {
-            egui::Modal::new(egui::Id::unique("backup_encryption"))
-                .backdrop_color(Color32::from_black_alpha(140))
-                .frame(theme::surface_frame(Surface::Raised).inner_margin(22))
-                .show(ctx, |ui| {
-                    ui.set_width(420.0);
-                    ui.heading(if dlg.enable { tr("Encrypt backups") } else { tr("Turn off encryption") });
-                    ui.add_space(8.0);
-                    if dlg.enable {
-                        ui.label(
-                            tr("Encrypted backups also contain saved passwords, Wi-Fi settings and Health data. \
-                             Without the password the backup cannot be restored."),
-                        );
-                        ui.add_space(8.0);
-                        ui.label(tr("New password"));
-                        ui.add(egui::TextEdit::singleline(&mut dlg.password).password(true));
-                        ui.label(tr("Repeat password"));
-                        ui.add(egui::TextEdit::singleline(&mut dlg.repeat).password(true));
-                    } else {
-                        ui.label(tr("Enter the current backup password. The device may ask for its passcode."));
-                        ui.add_space(8.0);
-                        ui.add(egui::TextEdit::singleline(&mut dlg.password).password(true));
-                    }
-                    ui.add_space(14.0);
-                    ui.horizontal(|ui| {
-                        if ui.button(tr("Cancel")).clicked() {
-                            close = true;
-                        }
-                        let ok = !dlg.password.is_empty() && (!dlg.enable || dlg.password == dlg.repeat);
-                        if ui.add_enabled(ok, theme::accent_button(tr("Apply"), ACCENT, ok)).clicked() {
-                            apply = Some((dlg.enable, dlg.password.clone()));
-                        }
-                    });
-                });
-        }
-        if close {
-            self.enc_dialog = None;
-        }
-        if let (Some((enable, pw)), Some(dev)) = (apply, self.device().cloned()) {
-            self.enc_dialog = None;
-            self.encryption.remove(dev.key());
-            self.start_job(JobKind::Other, tr("Backup encryption"), move |_| {
-                backup::set_encryption(&dev, enable, &pw).map_err(|e| format!("{e:#}"))?;
-                Ok(if enable {
+        let Some(dlg) = self.enc_dialog.take().filter(|_| apply) else {
+            return;
+        };
+        self.start_job(
+            JobKind::Harmless,
+            tr("Backup encryption"),
+            move |cancel, report| {
+                report.status(tr(
+                    "Confirm the change on the device if it asks for the passcode ...",
+                ));
+                backup::set_encryption(&dlg.device, dlg.enable, &dlg.password, cancel, report)?;
+                Ok(if dlg.enable {
                     tr("Backups of this device are now encrypted.").into()
                 } else {
                     tr("Backup encryption turned off.").into()
                 })
-            });
-        }
+            },
+        );
     }
 
     // ----- Apps ----------------------------------------------------------
@@ -508,7 +563,7 @@ impl App {
         state.loading = true;
         let dev = dev.clone();
         self.spawn(move |out| {
-            let res = apps::list(&dev).map_err(|e| format!("{e:#}"));
+            let res = answered(|| apps::list(&dev));
             out.send(Msg::Apps(key, res));
         });
     }
@@ -536,9 +591,10 @@ impl App {
                 {
                     let d = dev.clone();
                     let name = file_name(&path);
-                    self.start_job(JobKind::Other, &format!("Install {name}"), move |out| {
-                        out.send(Msg::JobStatus(format!("Installing {name} ...")));
-                        apps::install(&d, &path).map_err(|e| format!("{e:#}"))?;
+                    let title = trf("Install {}", &[&name]);
+                    self.start_job(JobKind::Harmless, &title, move |cancel, report| {
+                        report.status(trf("Installing {} ...", &[&name]));
+                        apps::install(&d, &path, cancel, report)?;
                         Ok(trf("{} installed.", &[&name]))
                     });
                 }
@@ -566,6 +622,10 @@ impl App {
         ui.add_space(10.0);
 
         let list = match self.apps.get(dev.key()).and_then(|a| a.list.clone()) {
+            None if busy => {
+                ui.label(RichText::new(tr("Another operation is running")).weak());
+                return;
+            }
             None => {
                 ui.horizontal(|ui| {
                     ui.spinner();
@@ -643,52 +703,47 @@ impl App {
                 });
             });
         if let Some(a) = remove {
-            self.confirm_uninstall = Some(a);
+            self.confirm_uninstall = Some((dev, a));
         }
     }
 
     pub(super) fn apps_dialog(&mut self, ctx: &egui::Context) {
-        let Some(app) = &self.confirm_uninstall else {
+        let Some((dev, app)) = &self.confirm_uninstall else {
             return;
         };
-        let mut confirm = None;
-        egui::Modal::new(egui::Id::unique("app_uninstall"))
-            .backdrop_color(Color32::from_black_alpha(140))
-            .frame(theme::surface_frame(Surface::Raised).inner_margin(22))
-            .show(ctx, |ui| {
-                ui.set_width(400.0);
-                ui.heading(trf("Uninstall {}?", &[&app.name]));
+        let connected = self
+            .devices
+            .find(dev)
+            .is_some_and(|d| d.mode == Mode::Normal);
+        let ok = connected && !self.busy();
+        let (mut close, mut remove) = (false, false);
+        dialog(ctx, "app_uninstall", 400.0, |ui| {
+            ui.heading(trf("Uninstall {}?", &[&app.name]));
+            ui.add_space(8.0);
+            ui.label(trf(
+                "The app and its data are removed from {}.",
+                &[&dev.label()],
+            ));
+            if !connected {
                 ui.add_space(8.0);
-                ui.label(tr("The app and its data are removed from the device."));
-                ui.add_space(14.0);
-                ui.horizontal(|ui| {
-                    if ui.button(tr("Cancel")).clicked() {
-                        confirm = Some(false);
-                    }
-                    if ui
-                        .add(theme::accent_button(tr("Uninstall"), DANGER, true))
-                        .clicked()
-                    {
-                        confirm = Some(true);
-                    }
-                });
-            });
-        match confirm {
-            Some(true) => {
-                let app = self.confirm_uninstall.take().unwrap();
-                if let Some(dev) = self.device().cloned() {
-                    self.start_job(
-                        JobKind::Other,
-                        &format!("Uninstall {}", app.name),
-                        move |_| {
-                            apps::uninstall(&dev, &app.bundle_id).map_err(|e| format!("{e:#}"))?;
-                            Ok(trf("{} uninstalled.", &[&app.name]))
-                        },
-                    );
-                }
+                ui.label(RichText::new(tr("This device is no longer connected.")).color(RED));
             }
-            Some(false) => self.confirm_uninstall = None,
-            None => {}
+            ui.add_space(14.0);
+            ui.horizontal(|ui| {
+                close = ui.button(tr("Cancel")).clicked();
+                let button = theme::accent_button(tr("Uninstall"), DANGER, ok);
+                remove = ui.add_enabled(ok, button).clicked();
+            });
+        });
+        if !close && !remove {
+            return;
+        }
+        if let Some((dev, app)) = self.confirm_uninstall.take().filter(|_| remove) {
+            let title = trf("Uninstall {}", &[&app.name]);
+            self.start_job(JobKind::Harmless, &title, move |cancel, report| {
+                apps::uninstall(&dev, &app.bundle_id, cancel, report)?;
+                Ok(trf("{} uninstalled.", &[&app.name]))
+            });
         }
     }
 
@@ -713,33 +768,21 @@ impl App {
                 !busy,
             ) {
                 let d = dev.clone();
-                self.start_job(JobKind::Other, tr("Export photos"), move |out| {
-                    let dir = media::new_photo_dir(&d).map_err(|e| format!("{e:#}"))?;
-                    // report progress from the growing target folder
-                    let done = Arc::new(AtomicBool::new(false));
-                    {
-                        let (done, out, dir) = (done.clone(), out.clone(), dir.clone());
-                        std::thread::spawn(move || {
-                            while !done.load(Ordering::Relaxed) {
-                                std::thread::sleep(Duration::from_secs(1));
-                                let (n, size) = media::count_files(&dir);
-                                out.send(Msg::JobStatus(format!(
-                                    "Copying photos ... {n} files, {}",
-                                    HumanBytes(size)
-                                )));
-                            }
-                        });
-                    }
-                    let result = media::export_photos(&d, &dir);
-                    done.store(true, Ordering::Relaxed);
-                    result.map_err(|e| format!("{e:#}"))?;
-                    let (n, size) = media::count_files(&dir);
-                    open_path(&dir);
-                    Ok(trf(
-                        "{} files ({}) copied to {}",
-                        &[&n, &HumanBytes(size), &dir.display()],
-                    ))
-                });
+                self.start_job(
+                    JobKind::Harmless,
+                    tr("Export photos"),
+                    move |cancel, report| {
+                        let (dir, files, size) = media::export_photos(&d, cancel, report)?;
+                        if files == 0 {
+                            return Ok(tr("There are no photos on the device.").into());
+                        }
+                        system::open(&dir);
+                        Ok(trf(
+                            "{} files ({}) copied to {}",
+                            &[&files, &HumanBytes(size), &dir.display()],
+                        ))
+                    },
+                );
             }
             if tool_tile(
                 ui,
@@ -749,9 +792,9 @@ impl App {
                 !busy,
             ) {
                 let d = dev.clone();
-                self.start_job(JobKind::Other, tr("Screenshot"), move |_| {
-                    let path = media::screenshot(&d).map_err(|e| format!("{e:#}"))?;
-                    open_path(&path);
+                self.start_job(JobKind::Fixed, tr("Screenshot"), move |_, _| {
+                    let path = media::screenshot(&d)?;
+                    system::open(&path);
                     Ok(trf("Screenshot saved to {}", &[&path.display()]))
                 });
             }
@@ -763,12 +806,26 @@ impl App {
                 !busy,
             ) {
                 let d = dev.clone();
-                self.start_job(JobKind::Other, tr("Crash reports"), move |out| {
-                    out.send(Msg::JobStatus(tr("Copying crash reports ...").into()));
-                    let (dir, n) = media::crash_reports(&d).map_err(|e| format!("{e:#}"))?;
-                    open_path(&dir);
-                    Ok(trf("{} crash reports copied to {}", &[&n, &dir.display()]))
-                });
+                self.start_job(
+                    JobKind::Harmless,
+                    tr("Crash reports"),
+                    move |cancel, report| {
+                        report.status(tr("Copying crash reports ..."));
+                        let (dir, copied, skipped) = media::crash_reports(&d, cancel, report)?;
+                        if copied == 0 {
+                            return Ok(tr("There are no crash reports on the device.").into());
+                        }
+                        system::open(&dir);
+                        Ok(if skipped == 0 {
+                            trf("{} crash reports copied to {}", &[&copied, &dir.display()])
+                        } else {
+                            trf(
+                                "{} crash reports copied to {}, {} could not be read",
+                                &[&copied, &dir.display(), &skipped],
+                            )
+                        })
+                    },
+                );
             }
             if tool_tile(
                 ui,
@@ -777,9 +834,7 @@ impl App {
                 tr("Photos, screenshots, reports"),
                 true,
             ) {
-                let dir = firmware::data_dir();
-                let _ = std::fs::create_dir_all(&dir);
-                open_path(&dir);
+                self.open_folder(&firmware::data_dir());
             }
         });
         ui.add_space(12.0);
@@ -801,6 +856,17 @@ impl App {
         let Some(dev) = self.normal_device(ui) else {
             return;
         };
+        if let Some(c) = &mut self.console {
+            let reason = c.ended.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let (Some(reason), Some(_)) = (reason, &c.log) {
+                c.log = None;
+                c.stopped = Some(if reason.is_empty() {
+                    tr("The device closed the connection.").into()
+                } else {
+                    device::explain(&reason)
+                });
+            }
+        }
         let running = self
             .console
             .as_ref()
@@ -860,13 +926,14 @@ impl App {
                         .unwrap_or_default();
                     match media::save_syslog(&dev, &lines) {
                         Ok(p) => {
-                            self.notice = Some((format!("Log saved to {}", p.display()), false));
+                            self.inform(trf("Log saved to {}", &[&p.display()]));
                             if let Some(d) = p.parent() {
-                                open_path(d);
+                                self.open_folder(d);
                             }
                         }
                         Err(e) => {
-                            self.notice = Some((format!("Could not save the log: {e:#}"), true))
+                            let text = trf("Could not save the log: {}", &[&format!("{e:#}")]);
+                            self.warn(text);
                         }
                     }
                     return;
@@ -880,6 +947,11 @@ impl App {
             }
         });
         ui.add_space(8.0);
+        if let Some(reason) = self.console.as_ref().and_then(|c| c.stopped.as_ref()) {
+            let text = trf("The console has stopped: {}", &[reason]);
+            ui.label(RichText::new(text).color(ORANGE));
+            ui.add_space(6.0);
+        }
 
         let Some(c) = &self.console else {
             ui.label(
@@ -916,27 +988,42 @@ impl App {
 
     fn start_console(&mut self, dev: &Device) {
         let lines = Arc::new(Mutex::new(VecDeque::new()));
+        let ended = Arc::new(Mutex::new(None));
         let (sink, ctx) = (lines.clone(), self.out.ctx.clone());
-        match media::SysLog::start(dev, move |line| {
-            if let Ok(mut l) = sink.lock() {
+        let (end, ctx2) = (ended.clone(), ctx.clone());
+        let log = media::SysLog::start(
+            dev,
+            move |line| {
+                let mut l = sink.lock().unwrap_or_else(|e| e.into_inner());
                 l.push_back(line);
                 while l.len() > CONSOLE_LIMIT {
                     l.pop_front();
                 }
-            }
-            ctx.request_repaint_after(Duration::from_millis(100));
-        }) {
+                drop(l);
+                ctx.request_repaint_after(Duration::from_millis(100));
+            },
+            move |reason| {
+                *end.lock().unwrap_or_else(|e| e.into_inner()) = Some(reason);
+                ctx2.request_repaint();
+            },
+        );
+        match log {
             Ok(log) => {
                 let filter = self.console.take().map(|c| c.filter).unwrap_or_default();
                 self.console = Some(Console {
                     device_key: dev.key().to_string(),
                     log: Some(log),
                     lines,
+                    ended,
+                    stopped: None,
                     filter,
                     paused: None,
                 });
             }
-            Err(e) => self.notice = Some((format!("Could not start the console: {e:#}"), true)),
+            Err(e) => {
+                let text = trf("Could not start the console: {}", &[&format!("{e:#}")]);
+                self.warn(text);
+            }
         }
     }
 }

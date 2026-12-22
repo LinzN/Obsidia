@@ -9,9 +9,16 @@
 //! `AppleMobileDeviceSupport64.msi` and installs it. iTunes itself is not
 //! installed.
 
-use anyhow::{bail, Context, Result};
+use crate::device::{self, Output};
+use crate::download::{self, write_error};
+use crate::firmware;
+use crate::i18n::{tr, trf};
+use crate::system;
+use anyhow::{anyhow, bail, Context, Result};
+use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::sync::atomic::AtomicBool;
+use std::time::Duration;
 
 /// Apple's permanent link to the current 64-bit iTunes installer.
 const ITUNES_URL: &str = "https://www.apple.com/itunes/download/win64";
@@ -31,46 +38,32 @@ pub fn supported() -> bool {
     cfg!(windows)
 }
 
-fn hidden(program: &str) -> Command {
-    #[allow(unused_mut)]
-    let mut cmd = Command::new(program);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
-    }
-    cmd.stdin(Stdio::null());
-    cmd
+/// Runs a script. Paths are handed over as environment variables, so no
+/// character in them can be mistaken for a command.
+fn powershell(script: &str, paths: &[(&str, &Path)], timeout: Duration) -> Result<Output> {
+    let mut cmd = system::command("powershell");
+    cmd.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-Command",
+        script,
+    ])
+    .envs(paths.iter().copied());
+    device::exec_cmd(cmd, "PowerShell", timeout)
 }
 
-fn powershell(script: &str) -> Result<String> {
-    let out = hidden("powershell")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-Command",
-            script,
-        ])
-        .output()
-        .context("failed to start PowerShell")?;
-    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        let first = stderr
-            .lines()
-            .find(|l| !l.trim().is_empty())
-            .unwrap_or("")
-            .trim();
-        bail!("PowerShell failed: {first}");
+/// What a short script prints.
+fn ask(script: &str, paths: &[(&str, &Path)]) -> Result<String> {
+    let out = powershell(script, paths, Duration::from_secs(120))?;
+    if !out.ok() {
+        bail!(
+            "PowerShell: {}",
+            out.stderr.lines().next().unwrap_or("?").trim()
+        );
     }
-    Ok(stdout)
-}
-
-/// Single quotes are the only special character in a PowerShell literal.
-fn ps_quote(path: &Path) -> String {
-    format!("'{}'", path.display().to_string().replace('\'', "''"))
+    Ok(out.stdout.trim().to_string())
 }
 
 pub fn status() -> Status {
@@ -78,12 +71,11 @@ pub fn status() -> Status {
         return Status::default();
     }
     let names = STORE_PACKAGES.map(|p| format!("'{p}'")).join(",");
-    let store_app = powershell(&format!(
-        "@(Get-AppxPackage | Where-Object {{ $_.Name -in {names} }}).Count"
-    ))
-    .ok()
-    .and_then(|n| n.parse::<u32>().ok())
-    .is_some_and(|n| n > 0);
+    let count = format!("@(Get-AppxPackage | Where-Object {{ $_.Name -in {names} }}).Count");
+    let store_app = ask(&count, &[])
+        .ok()
+        .and_then(|n| n.parse::<u32>().ok())
+        .is_some_and(|n| n > 0);
     Status {
         store_app,
         classic: classic_version(),
@@ -96,90 +88,105 @@ fn classic_version() -> Option<String> {
     let script = "Get-ItemProperty 'HKLM:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*' \
                   -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -eq 'Apple Mobile Device Support' } \
                   | Select-Object -First 1 -ExpandProperty DisplayVersion";
-    powershell(script).ok().filter(|v| !v.is_empty())
+    ask(script, &[]).ok().filter(|v| !v.is_empty())
 }
 
 pub fn remove_store_apps() -> Result<()> {
     let names = STORE_PACKAGES.map(|p| format!("'{p}'")).join(",");
-    powershell(&format!(
-        "Get-AppxPackage | Where-Object {{ $_.Name -in {names} }} | Remove-AppxPackage"
-    ))?;
+    let script = format!(
+        "$ErrorActionPreference = 'Stop'; \
+         Get-AppxPackage | Where-Object {{ $_.Name -in {names} }} | Remove-AppxPackage"
+    );
+    ask(&script, &[]).context(tr("The Apple Devices app could not be removed"))?;
     Ok(())
 }
 
 fn work_dir() -> Result<PathBuf> {
-    let dir = crate::firmware::cache_dir()?.join("drivers");
-    std::fs::create_dir_all(&dir)?;
+    let dir = firmware::cache_dir()?.join("drivers");
+    fs::create_dir_all(&dir).map_err(|e| write_error(e, &dir.join("file")))?;
     Ok(dir)
 }
 
 /// Downloads the iTunes installer (reused if already present and valid).
-pub fn download_installer(mut progress: impl FnMut(u64, u64)) -> Result<PathBuf> {
-    use std::io::{Read, Write};
-
+pub fn download_installer(
+    cancel: &AtomicBool,
+    mut progress: impl FnMut(u64, u64),
+) -> Result<PathBuf> {
     let path = work_dir()?.join("iTunes64Setup.exe");
     if path.is_file() && verify_signature(&path).is_ok() {
         return Ok(path);
     }
-    let mut resp = crate::firmware::http()?
-        .get(ITUNES_URL)
-        .send()?
-        .error_for_status()
-        .context("downloading the iTunes installer from apple.com failed")?;
-    let total = resp.content_length().unwrap_or(0);
     let part = path.with_extension("part");
-    let mut file = std::fs::File::create(&part)?;
-    let mut buf = vec![0u8; 256 * 1024];
-    let mut done = 0u64;
-    loop {
-        let n = resp.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        file.write_all(&buf[..n])?;
-        done += n as u64;
-        progress(done, total);
-    }
-    file.flush()?;
-    drop(file);
-    std::fs::rename(&part, &path)?;
+    download::fetch(&firmware::http()?, ITUNES_URL, &part, 0, cancel, &mut |s| {
+        progress(s.done, s.total)
+    })?;
+    fs::rename(&part, &path).map_err(|e| write_error(e, &path))?;
     verify_signature(&path)?;
     Ok(path)
 }
 
 /// The file must carry a valid Authenticode signature issued to Apple Inc.
-pub fn verify_signature(path: &Path) -> Result<()> {
-    let out = powershell(&format!(
-        "$s = Get-AuthenticodeSignature -LiteralPath {}; \"$($s.Status)|$($s.SignerCertificate.Subject)\"",
-        ps_quote(path)
-    ))?;
+/// Otherwise it is deleted.
+fn verify_signature(path: &Path) -> Result<()> {
+    let out = ask(
+        "$s = Get-AuthenticodeSignature -LiteralPath $env:OBSIDIA_FILE; \
+         \"$($s.Status)|$($s.SignerCertificate.Subject)\"",
+        &[("OBSIDIA_FILE", path)],
+    )?;
     let (state, subject) = out.split_once('|').unwrap_or((out.as_str(), ""));
     if state != "Valid" || !subject.contains("O=Apple Inc.") {
-        let _ = std::fs::remove_file(path);
-        bail!("the downloaded installer is not validly signed by Apple ({state}, {subject})");
+        let _ = fs::remove_file(path);
+        bail!(trf(
+            "The downloaded installer is not signed by Apple ({}, {}). It was deleted, please try again.",
+            &[&state, &subject]
+        ));
     }
     Ok(())
 }
 
-/// Unpacks the installer and returns the driver package.
-pub fn extract_driver(installer: &Path) -> Result<PathBuf> {
+/// A file nobody can change or replace until this is dropped.
+pub struct Sealed {
+    path: PathBuf,
+    _file: File,
+}
+
+fn seal(path: PathBuf) -> Result<Sealed> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 1;
+        options.share_mode(FILE_SHARE_READ);
+    }
+    let file = options
+        .open(&path)
+        .map_err(|e| anyhow!("{}: {e}", path.display()))?;
+    Ok(Sealed { path, _file: file })
+}
+
+/// Unpacks the installer and returns the driver package. It stays sealed from
+/// before its signature is checked until it is installed, as Windows installs
+/// it with administrator rights.
+pub fn extract_driver(installer: &Path) -> Result<Sealed> {
     let dir = work_dir()?.join("extracted");
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir)?;
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).map_err(|e| write_error(e, &dir.join("file")))?;
     // The bootstrapper writes the MSIs next to itself.
     let exe = dir.join("iTunes64Setup.exe");
-    std::fs::copy(installer, &exe)?;
-    let status = hidden(&exe.to_string_lossy())
-        .arg("/extract")
-        .current_dir(&dir)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .context("failed to unpack the iTunes installer")?;
-    let msi = find_file(&dir, DRIVER_MSI)
-        .with_context(|| format!("{DRIVER_MSI} not found in the installer (exit {status})"))?;
-    verify_signature(&msi)?;
-    Ok(msi)
+    fs::copy(installer, &exe).map_err(|e| write_error(e, &exe))?;
+    let mut cmd = std::process::Command::new(&exe);
+    cmd.arg("/extract").current_dir(&dir);
+    let out = device::exec_cmd(cmd, "iTunes64Setup.exe", Duration::from_secs(600))?;
+    let msi = find_file(&dir, DRIVER_MSI).with_context(|| {
+        trf(
+            "{} was not found in Apple's installer (exit code {})",
+            &[&DRIVER_MSI, &out.code.unwrap_or(-1)],
+        )
+    })?;
+    let sealed = seal(msi)?;
+    verify_signature(&sealed.path)?;
+    Ok(sealed)
 }
 
 fn find_file(dir: &Path, name: &str) -> Option<PathBuf> {
@@ -202,68 +209,53 @@ fn find_file(dir: &Path, name: &str) -> Option<PathBuf> {
 /// For the Microsoft Store version, which does not install other software
 /// itself: copies the driver package to `Documents/Obsidia/Drivers`, where
 /// the user can run it. Returns the copied file.
-pub fn stage_for_manual_install(msi: &Path) -> Result<PathBuf> {
-    let dir = crate::firmware::data_dir().join("Drivers");
-    std::fs::create_dir_all(&dir)?;
+pub fn stage_for_manual_install(msi: &Sealed) -> Result<PathBuf> {
+    let dir = firmware::data_dir().join("Drivers");
     let target = dir.join(DRIVER_MSI);
-    std::fs::copy(msi, &target)?;
+    fs::create_dir_all(&dir)
+        .and_then(|()| fs::copy(&msi.path, &target))
+        .map_err(|e| write_error(e, &target))?;
     Ok(target)
 }
 
 /// Opens Explorer with `file` selected.
 pub fn reveal(file: &Path) {
-    let _ = hidden("explorer")
+    if let Ok(child) = system::command("explorer")
         .arg(format!("/select,{}", file.display()))
-        .spawn();
-}
-
-/// Installs the driver package. Windows asks for administrator rights.
-pub fn install_msi(msi: &Path) -> Result<()> {
-    let log = crate::firmware::logs_dir()
-        .map(|d| d.join("apple-drivers-install.log"))
-        .unwrap_or_else(|_| msi.with_extension("log"));
-    let script = format!(
-        "$p = Start-Process -FilePath msiexec.exe -Verb RunAs -Wait -PassThru -ArgumentList \
-         @('/i', '\"{}\"', '/passive', '/norestart', '/l*v', '\"{}\"'); exit $p.ExitCode",
-        msi.display(),
-        log.display()
-    );
-    let status = hidden("powershell")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-Command",
-            &script,
-        ])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .context("failed to start the driver installation")?;
-    match status.code() {
-        Some(0) | Some(3010) => Ok(()),
-        Some(1602) => bail!("installation cancelled"),
-        Some(1618) => bail!("another installation is running, try again when it has finished"),
-        Some(1) => bail!("administrator rights were not granted"),
-        code => bail!(
-            "the driver installation failed (exit code {}), see {}",
-            code.map(|c| c.to_string())
-                .unwrap_or_else(|| "unknown".into()),
-            log.display()
-        ),
+        .spawn()
+    {
+        system::reap(child);
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn quotes_powershell_literals() {
-        assert_eq!(
-            ps_quote(Path::new("C:\\O'Neil\\a.exe")),
-            "'C:\\O''Neil\\a.exe'"
-        );
+/// Installs the driver package. Windows asks for administrator rights.
+pub fn install_msi(msi: &Sealed) -> Result<()> {
+    let log = firmware::log_dir()
+        .map(|d| d.join("apple-drivers-install.log"))
+        .unwrap_or_else(|_| msi.path.with_extension("log"));
+    // Start-Process does not quote arguments, and a path can't contain quotes
+    let script = "$a = @('/i', ('\"' + $env:OBSIDIA_FILE + '\"'), '/passive', '/norestart', \
+                  '/l*v', ('\"' + $env:OBSIDIA_LOG + '\"')); \
+                  $p = Start-Process -FilePath msiexec.exe -Verb RunAs -Wait -PassThru -ArgumentList $a; \
+                  exit $p.ExitCode";
+    let out = powershell(
+        script,
+        &[("OBSIDIA_FILE", &msi.path), ("OBSIDIA_LOG", &log)],
+        Duration::from_secs(60 * 60),
+    )?;
+    match out.code {
+        Some(0) | Some(3010) => Ok(()),
+        Some(1602) => bail!(tr("The installation was cancelled.")),
+        Some(1618) => bail!(tr(
+            "Another installation is running, try again when it has finished."
+        )),
+        Some(1) => bail!(tr("Administrator rights were not granted.")),
+        code => bail!(trf(
+            "The driver installation failed (exit code {}), see {}",
+            &[
+                &code.map_or("?".to_string(), |c| c.to_string()),
+                &log.display()
+            ]
+        )),
     }
 }

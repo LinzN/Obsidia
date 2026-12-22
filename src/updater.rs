@@ -5,15 +5,20 @@
 //! Set `OBSIDIA_NO_UPDATE_CHECK=1` to disable the automatic check,
 //! `OBSIDIA_UPDATE_URL` overrides the release endpoint.
 
+use crate::device;
+use crate::download::{self, net_error, write_error};
 use crate::firmware;
+use crate::i18n::{tr, trf};
+use crate::system;
 use anyhow::{anyhow, bail, Context, Result};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
+use std::sync::OnceLock;
+use std::time::Duration;
 
 const REPO: &str = "LinzN/obsidia";
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -55,15 +60,12 @@ fn latest_release_url() -> String {
         .unwrap_or_else(|_| format!("https://api.github.com/repos/{REPO}/releases/latest"))
 }
 
-/// False if updates are turned off by the administrator: environment variable
-/// `OBSIDIA_NO_UPDATE_CHECK=1` or, on Windows, the policy value
-/// `HKLM\Software\Policies\MirraNET\Obsidia\DisableUpdates = 1`.
 /// True when Obsidia runs as the Microsoft Store (MSIX) package. The Store
 /// installs updates itself, so the built-in updater stays off.
 pub fn store_managed() -> bool {
     #[cfg(windows)]
     {
-        static PACKAGED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        static PACKAGED: OnceLock<bool> = OnceLock::new();
         *PACKAGED.get_or_init(|| {
             use windows_sys::Win32::Storage::Packaging::Appx::GetCurrentPackageFullName;
             const APPMODEL_ERROR_NO_PACKAGE: u32 = 15700;
@@ -79,38 +81,45 @@ pub fn store_managed() -> bool {
     }
 }
 
+/// Whether Obsidia may look for updates by itself. Can be turned off with the
+/// environment variable `OBSIDIA_NO_UPDATE_CHECK=1` or by the administrator.
 pub fn auto_check_enabled() -> bool {
-    if store_managed() {
-        return false;
-    }
     let env_off = matches!(
         std::env::var("OBSIDIA_NO_UPDATE_CHECK").as_deref(),
         Ok("1") | Ok("true") | Ok("yes")
     );
-    !env_off && !disabled_by_policy()
+    !env_off && blocked().is_none()
 }
 
+/// Why this copy of Obsidia must not update itself at all.
+pub fn blocked() -> Option<&'static str> {
+    if store_managed() {
+        Some(tr("Updates are installed by the Microsoft Store."))
+    } else if disabled_by_policy() {
+        Some(tr("Updates are turned off by your administrator."))
+    } else {
+        None
+    }
+}
+
+/// On Windows, the policy value
+/// `HKLM\Software\Policies\MirraNET\Obsidia\DisableUpdates = 1`.
 fn disabled_by_policy() -> bool {
-    if !cfg!(windows) {
-        return false;
-    }
-    #[allow(unused_mut)]
-    let mut cmd = Command::new("reg");
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
-    }
-    cmd.args([
-        "query",
-        r"HKLM\Software\Policies\MirraNET\Obsidia",
-        "/v",
-        "DisableUpdates",
-    ])
-    .stderr(std::process::Stdio::null())
-    .output()
-    .map(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).contains("0x1"))
-    .unwrap_or(false)
+    static DISABLED: OnceLock<bool> = OnceLock::new();
+    *DISABLED.get_or_init(|| {
+        if !cfg!(windows) {
+            return false;
+        }
+        let mut cmd = system::command("reg");
+        cmd.args([
+            "query",
+            r"HKLM\Software\Policies\MirraNET\Obsidia",
+            "/v",
+            "DisableUpdates",
+        ]);
+        device::exec_cmd(cmd, "reg", Duration::from_secs(10))
+            .is_ok_and(|out| out.ok() && out.stdout.contains("0x1"))
+    })
 }
 
 /// Whether this user can install an update. The Windows MSI installs for all
@@ -118,11 +127,15 @@ fn disabled_by_policy() -> bool {
 pub fn can_install() -> bool {
     #[cfg(windows)]
     {
-        !store_managed() && windows_can_elevate()
+        static CAN: OnceLock<bool> = OnceLock::new();
+        *CAN.get_or_init(|| blocked().is_none() && windows_can_elevate())
     }
     #[cfg(target_os = "linux")]
     {
-        crate::device::command_exists("pkexec")
+        // the packages are for Debian, Ubuntu and their relatives
+        ["pkexec", "apt-get"]
+            .into_iter()
+            .all(device::command_exists)
     }
     #[cfg(not(any(windows, target_os = "linux")))]
     {
@@ -174,20 +187,22 @@ fn windows_can_elevate() -> bool {
 
 /// Returns the latest release if it is newer than the running version.
 pub fn check() -> Result<Option<Update>> {
+    if let Some(reason) = blocked() {
+        bail!(reason);
+    }
     let resp = firmware::http()?
         .get(latest_release_url())
         .header("Accept", "application/vnd.github+json")
         .send()
-        .context("could not reach GitHub")?;
+        .map_err(net_error)?;
     // 404: no release published yet
     if resp.status() == reqwest::StatusCode::NOT_FOUND {
         return Ok(None);
     }
     let release: Release = resp
         .error_for_status()
-        .context("could not reach GitHub")?
-        .json()
-        .context("unexpected response from GitHub")?;
+        .and_then(|r| r.json())
+        .map_err(net_error)?;
 
     if release.draft || release.prerelease {
         return Ok(None);
@@ -205,7 +220,7 @@ pub fn check() -> Result<Option<Update>> {
     let asset = release
         .assets
         .into_iter()
-        .find(|a| matches_platform(&a.name));
+        .find(|a| fits(&a.name, std::env::consts::OS, std::env::consts::ARCH));
 
     Ok(Some(Update {
         version,
@@ -216,15 +231,23 @@ pub fn check() -> Result<Option<Update>> {
     }))
 }
 
-fn matches_platform(name: &str) -> bool {
-    let name = name.to_ascii_lowercase();
-    if cfg!(windows) {
-        name.ends_with(".msi")
-    } else if cfg!(target_os = "macos") {
-        name.ends_with(".dmg")
-    } else {
-        name.ends_with(".deb") && name.contains("amd64")
-    }
+/// Whether the package `name` can be installed on this kind of computer. The
+/// name comes from a server and becomes a file name.
+fn fits(name: &str, os: &str, arch: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let kind = match os {
+        "windows" => ".msi",
+        "macos" => ".dmg",
+        "linux" => ".deb",
+        _ => return false,
+    };
+    let made_for = |names: &[&str]| names.iter().any(|n| lower.contains(n));
+    let arch = match arch {
+        "x86_64" => made_for(&["x64", "amd64", "x86_64", "universal"]),
+        "aarch64" => made_for(&["arm64", "aarch64", "universal"]),
+        _ => false,
+    };
+    arch && lower.ends_with(kind) && firmware::plain(name) == name
 }
 
 fn parse_version(v: &str) -> Option<(u64, u64, u64)> {
@@ -253,59 +276,62 @@ pub fn download(
     let asset = update
         .asset
         .as_ref()
-        .ok_or_else(|| anyhow!("this release has no installer for your platform"))?;
-    let checksums_url = update
-        .checksums_url
-        .as_ref()
-        .ok_or_else(|| anyhow!("this release has no SHA256SUMS file"))?;
-
+        .ok_or_else(|| anyhow!(tr("No installer for this platform in the release")))?;
+    let checksums_url = update.checksums_url.as_ref().ok_or_else(|| {
+        anyhow!(tr(
+            "This release has no checksums, so it can't be verified."
+        ))
+    })?;
     let expected = expected_checksum(checksums_url, &asset.name)?;
 
     let dir = firmware::cache_dir()?.join("updates");
-    fs::create_dir_all(&dir)?;
+    fs::create_dir_all(&dir).map_err(|e| write_error(e, &dir.join("file")))?;
+    // installers of earlier updates are of no use any more
+    for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
+        if !entry.file_name().to_string_lossy().starts_with(&asset.name) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
     let path = dir.join(&asset.name);
+    if sha256(&path).is_ok_and(|sum| sum.eq_ignore_ascii_case(&expected)) {
+        return Ok(path);
+    }
 
-    let mut resp = firmware::http()?
-        .get(&asset.url)
-        .send()?
-        .error_for_status()?;
-    let total = resp.content_length().unwrap_or(asset.size);
-    let mut file = File::create(&path)?;
+    let part = dir.join(format!("{}.part", asset.name));
+    let client = firmware::http()?;
+    download::fetch(&client, &asset.url, &part, asset.size, cancel, &mut |s| {
+        progress(s.done, s.total)
+    })?;
+    if !sha256(&part)?.eq_ignore_ascii_case(&expected) {
+        let _ = fs::remove_file(&part);
+        bail!(tr(
+            "The downloaded update is damaged (wrong checksum). Please try again."
+        ));
+    }
+    fs::rename(&part, &path).map_err(|e| write_error(e, &path))?;
+    Ok(path)
+}
+
+fn sha256(path: &Path) -> Result<String> {
+    let mut file = File::open(path)?;
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 256 * 1024];
-    let mut done = 0u64;
     loop {
-        if cancel.load(Ordering::Relaxed) {
-            drop(file);
-            let _ = fs::remove_file(&path);
-            bail!("download cancelled");
-        }
-        let n = resp.read(&mut buf)?;
+        let n = file.read(&mut buf)?;
         if n == 0 {
-            break;
+            return Ok(hex::encode(hasher.finalize()));
         }
-        file.write_all(&buf[..n])?;
         hasher.update(&buf[..n]);
-        done += n as u64;
-        progress(done, total);
     }
-    file.flush()?;
-    drop(file);
-
-    let actual = hex::encode(hasher.finalize());
-    if !actual.eq_ignore_ascii_case(&expected) {
-        let _ = fs::remove_file(&path);
-        bail!("checksum mismatch for {} - update aborted", asset.name);
-    }
-    Ok(path)
 }
 
 fn expected_checksum(url: &str, file_name: &str) -> Result<String> {
     let text = firmware::http()?
         .get(url)
-        .send()?
-        .error_for_status()?
-        .text()?;
+        .send()
+        .and_then(|r| r.error_for_status())
+        .and_then(|r| r.text())
+        .map_err(net_error)?;
     text.lines()
         .filter_map(|line| {
             let mut parts = line.split_whitespace();
@@ -316,35 +342,49 @@ fn expected_checksum(url: &str, file_name: &str) -> Result<String> {
         .ok_or_else(|| anyhow!("{file_name} is not listed in SHA256SUMS"))
 }
 
-/// Start the downloaded installer. The caller should exit afterwards so the
-/// installer can replace the running program.
-pub fn install(path: &Path) -> Result<()> {
+/// What has to happen after [`install`].
+#[derive(Debug, PartialEq)]
+pub enum Installed {
+    /// The installer is running and replaces Obsidia, which has to be closed.
+    Close,
+    /// The new version is installed and used from the next start on.
+    Done,
+}
+
+/// Installs the downloaded update.
+pub fn install(path: &Path) -> Result<Installed> {
     if cfg!(windows) {
-        Command::new("msiexec")
+        system::command("msiexec")
             .arg("/i")
             .arg(path)
             .arg("/passive")
             .arg("/norestart")
             .spawn()
             .context("could not start msiexec")?;
-    } else if cfg!(target_os = "macos") {
-        Command::new("open")
+        return Ok(Installed::Close);
+    }
+    if cfg!(target_os = "macos") {
+        system::command("open")
             .arg(path)
             .spawn()
             .context("could not open the disk image")?;
-    } else if crate::device::command_exists("pkexec") {
-        Command::new("pkexec")
-            .args(["apt-get", "install", "-y"])
-            .arg(path)
-            .spawn()
-            .context("could not start pkexec")?;
-    } else {
-        bail!(
-            "install the update manually: sudo apt install {}",
-            path.display()
-        );
+        return Ok(Installed::Close);
     }
-    Ok(())
+    if !can_install() {
+        bail!(trf(
+            "Install the update by hand: sudo apt install {}",
+            &[&path.display()]
+        ));
+    }
+    let mut cmd = system::command("pkexec");
+    cmd.args(["apt-get", "install", "-y"]).arg(path);
+    let out = device::exec_cmd(cmd, "pkexec", Duration::from_secs(30 * 60))?;
+    match out.code {
+        Some(0) => Ok(Installed::Done),
+        // the password dialog was closed or the password was wrong
+        Some(126 | 127) => bail!(tr("Administrator rights were not granted.")),
+        _ => bail!(out.reason()),
+    }
 }
 
 #[cfg(test)]
@@ -360,5 +400,30 @@ mod tests {
         assert!(!is_newer("0.3.9", "0.4.0"));
         assert!(!is_newer("garbage", "0.4.0"));
         assert!(is_newer("0.5.0-beta", "0.4.0"));
+    }
+
+    #[test]
+    fn picks_the_package_for_this_computer() {
+        let pick = |os, arch| {
+            [
+                "obsidia-1.0.4-macos-arm64.dmg",
+                "obsidia-1.0.4-x64-store.msix",
+                "obsidia-1.0.4-x64.msi",
+                "obsidia_1.0.4-1_amd64.deb",
+                "SHA256SUMS",
+            ]
+            .into_iter()
+            .find(|n| fits(n, os, arch))
+        };
+        assert_eq!(pick("windows", "x86_64"), Some("obsidia-1.0.4-x64.msi"));
+        assert_eq!(pick("linux", "x86_64"), Some("obsidia_1.0.4-1_amd64.deb"));
+        assert_eq!(
+            pick("macos", "aarch64"),
+            Some("obsidia-1.0.4-macos-arm64.dmg")
+        );
+        // no package for these yet
+        assert_eq!(pick("macos", "x86_64"), None);
+        assert_eq!(pick("linux", "aarch64"), None);
+        assert!(!fits("..\\..\\x64.msi", "windows", "x86_64"));
     }
 }

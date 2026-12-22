@@ -8,18 +8,28 @@
 mod apps;
 mod backup;
 mod cli;
+mod clock;
+mod crash;
 mod device;
 mod diagnostics;
+mod download;
 mod drivers;
 mod firmware;
 mod gui;
 mod guides;
 mod i18n;
 mod icons;
+mod ipsw;
+mod job;
+mod journal;
+mod lock;
 mod media;
+mod restore;
 mod settings;
+mod system;
 mod theme;
 mod updater;
+mod usb;
 
 use clap::Parser;
 
@@ -56,7 +66,7 @@ fn main() {
 
     let args = Args::parse();
     let result = match args.command {
-        None | Some(cli::Cmd::Gui) => gui::run(),
+        None | Some(cli::Cmd::Gui) => gui::run().inspect_err(crash::no_window),
         Some(cmd) => cli::run(cmd, args.udid.as_deref()),
     };
     if let Err(e) = result {
