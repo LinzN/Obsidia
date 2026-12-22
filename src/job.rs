@@ -143,15 +143,16 @@ fn user_request(line: &str) -> Option<&'static str> {
     }
 }
 
-/// `[=====     ]  42.5%` or `Uploading:  42.5%`
+/// `[=====     ]  42.5%` or `Uploading filesystem:  42.5%`
 fn is_progress_bar(line: &str) -> bool {
-    let line = line.trim();
+    let number = |text: &str| text.trim().parse::<f32>().is_ok();
     line.contains("[=")
         || line.contains("[ ")
-        || line.split_once(':').is_some_and(|(label, value)| {
-            label.chars().all(char::is_alphanumeric)
-                && value.trim().trim_end_matches('%').parse::<f32>().is_ok()
-        })
+        || line
+            .trim()
+            .strip_suffix('%')
+            .and_then(|l| l.rsplit_once(':'))
+            .is_some_and(|(_, value)| number(value))
 }
 
 /// The percentage at the end of a line like `Sending filesystem ... 42.5%`.
@@ -203,6 +204,8 @@ mod tests {
             "[=================>              ]  42.5%",
             "[                                                  ]   0% Finished",
             "Uploading:  42.5%",
+            "Cryptex1,SystemOS:   3.0%",
+            "Verifying filesystem: 100.0%",
             "Receiving files [====      ] 12%",
         ] {
             assert!(

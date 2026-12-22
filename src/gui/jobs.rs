@@ -45,7 +45,10 @@ impl Job {
                 self.percent = self.percent.filter(|p| *p < 99.9);
                 self.detail = line.trim().to_string();
             }
-            Event::Percent(percent) => self.percent = Some(percent),
+            Event::Percent(percent) => {
+                self.percent = Some(percent);
+                self.detail = format!("{percent:.0} %");
+            }
             Event::Status(text, percent) => {
                 self.status = text;
                 self.percent = percent;
@@ -387,6 +390,7 @@ mod tests {
         job.show(Event::Status("Transferring".into(), None));
         job.show(Event::Log(" Sending filesystem now... ".into()));
         job.show(Event::Percent(40.0));
+        assert_eq!(job.detail, "40 %");
         job.show(Event::Log("Something else".into()));
         assert_eq!(job.percent, Some(40.0));
         assert_eq!(

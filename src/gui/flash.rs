@@ -721,7 +721,7 @@ impl App {
             if !owned.is_empty() {
                 ui.label(
                     RichText::new(trf(
-                        "\u{e4e0} \"Find My\" is on ({}). After the restore the device can only be set up with the Apple ID and password of its owner. Turn it off in Settings first if the device is handed over.",
+                        "\u{e4e0} \"Find My\" is on: {}. After the restore the device can only be set up with the Apple ID and password of its owner. Turn it off in Settings first if the device is handed over.",
                         &[&owned.join(", ")],
                     ))
                     .color(RED),
@@ -746,7 +746,7 @@ impl App {
             if !unknown.is_empty() {
                 ui.label(
                     RichText::new(trf(
-                        "\u{e4e0} In recovery mode the installed version is not known ({}). If it is newer than {}, all data will be lost.",
+                        "\u{e4e0} In recovery mode the installed version is not known: {}. If it is newer than {}, all data will be lost.",
                         &[&unknown.join(", "), &req.version],
                     ))
                     .color(ORANGE),

@@ -1,6 +1,6 @@
 //! Firmware metadata (ipsw.me API) and IPSW downloads.
 
-use crate::download::{self, net_error, write_error};
+use crate::download::{self, net_error, refuse_web_page, write_error};
 use crate::i18n::{tr, trf};
 use crate::ipsw::{self, IpswInfo};
 use crate::lock::FileLock;
@@ -152,16 +152,20 @@ fn get_json<T: DeserializeOwned>(url: &str) -> Result<T> {
     let client = http()?;
     let mut attempt = 1;
     loop {
-        let answer = client
-            .get(url)
-            .send()
-            .and_then(|r| r.error_for_status())
-            .and_then(|r| r.json());
+        let answer = match client.get(url).send().and_then(|r| r.error_for_status()) {
+            Ok(answer) => {
+                refuse_web_page(&answer, url)?;
+                let from = answer.url().clone();
+                answer.json().map_err(|e| e.with_url(from))
+            }
+            Err(e) => Err(e),
+        };
         match answer {
             Ok(value) => return Ok(value),
             Err(e)
                 if attempt < 3
-                    && (e.is_connect()
+                    && (e.is_request()
+                        || e.is_body()
                         || e.is_timeout()
                         || e.status().is_some_and(|s| s.is_server_error())) =>
             {
@@ -1091,6 +1095,46 @@ mod tests {
         assert_eq!(fs::read(dir.part()).unwrap(), data[..100_000]);
         get(&fw, &dir.ipsw()).unwrap();
         assert_eq!(fs::read(dir.ipsw()).unwrap(), data);
+    }
+
+    #[test]
+    fn firmware_list_with_a_bad_connection() {
+        let ask = |how: Behaviour| {
+            let server = serve(b"[1, 2]".to_vec(), how);
+            get_json::<Vec<u8>>(&server.url).map_err(|e| e.to_string())
+        };
+        assert_eq!(ask(Behaviour::default()), Ok(vec![1, 2]));
+        let login = Behaviour {
+            web_page: true,
+            bad_answers: 1,
+            ..Default::default()
+        };
+        assert!(ask(login).unwrap_err().contains("sign in"));
+        // the next attempt works
+        for how in [
+            Behaviour {
+                drop_after: Some(3),
+                bad_answers: 1,
+                ..Default::default()
+            },
+            Behaviour {
+                status: Some("502 Bad Gateway"),
+                bad_answers: 1,
+                ..Default::default()
+            },
+        ] {
+            assert_eq!(ask(how), Ok(vec![1, 2]));
+        }
+        let missing = Behaviour {
+            status: Some("404 Not Found"),
+            bad_answers: 9,
+            ..Default::default()
+        };
+        let error = ask(missing).unwrap_err();
+        assert_eq!(error, "127.0.0.1 answered: 404 Not Found");
+        let server = serve(b"nonsense".to_vec(), Behaviour::default());
+        let error = get_json::<Vec<u8>>(&server.url).unwrap_err().to_string();
+        assert_eq!(error, "127.0.0.1 sent an unexpected answer");
     }
 
     #[test]

@@ -55,6 +55,8 @@ const ICON_PNG: &[u8] = include_bytes!("../assets/icon-256.png");
 
 pub fn run() -> anyhow::Result<()> {
     crash::install();
+    // for everything that can go wrong before the settings are read
+    crate::i18n::set_language("");
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Obsidia")
         .with_inner_size([1280.0, 800.0])
@@ -1569,98 +1571,85 @@ impl App {
 
     /// Version and update state shown under the project card.
     fn version_status(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            ui.add_space(4.0);
-            ui.label(RichText::new(trf("Version {}", &[&updater::CURRENT_VERSION])).small());
-            ui.label(RichText::new("·").small().weak());
-            if let Some(reason) = updater::blocked() {
+        // there is little space, the rest is in the tooltip
+        let (text, color, hint) = match (&self.update, updater::blocked()) {
+            (_, Some(reason)) => {
                 let text = if updater::store_managed() {
                     "Microsoft Store"
                 } else {
                     tr("Updates managed by IT")
                 };
-                ui.label(RichText::new(text).small().weak())
-                    .on_hover_text(reason);
-                return;
+                (text.into(), theme::TEXT_WEAK, reason.to_string())
             }
-            match &self.update {
-                Some(UpdateState::Checking) => {
-                    ui.label(RichText::new(tr("Checking for updates ...")).small().weak());
-                }
-                Some(UpdateState::UpToDate) => {
-                    ui.label(
-                        RichText::new(format!("\u{e182} {}", tr("Up to date")))
-                            .small()
-                            .color(GREEN),
-                    );
-                }
-                Some(UpdateState::Installing(_)) => {
-                    ui.label(RichText::new(tr("Installing update ...")).small().weak());
-                }
-                Some(UpdateState::Installed(_)) => {
-                    let text = RichText::new(tr("Update installed, restart Obsidia"));
-                    ui.label(text.small().color(GREEN));
-                }
+            (Some(UpdateState::Checking), _) => {
+                let hint = tr("Checking for updates ...").into();
+                (tr("Checking ...").into(), theme::TEXT_WEAK, hint)
+            }
+            (Some(UpdateState::UpToDate), _) => {
+                let hint = tr("Obsidia is up to date.").into();
+                (format!("\u{e182} {}", tr("Up to date")), GREEN, hint)
+            }
+            (Some(UpdateState::Installing(u)), _) => {
+                let hint = trf("Installing Obsidia {} ...", &[&u.version]);
+                (tr("Installing ...").into(), theme::TEXT_WEAK, hint)
+            }
+            (Some(UpdateState::Installed(u)), _) => {
+                let hint = trf(
+                    "Obsidia {} is installed. Close Obsidia and start it again to use it.",
+                    &[&u.version],
+                );
+                (tr("Restart needed").into(), GREEN, hint)
+            }
+            (
                 Some(
                     UpdateState::Available(u)
                     | UpdateState::Ready(u, _)
                     | UpdateState::Downloading { update: u, .. },
-                ) => {
-                    let text = RichText::new(trf("Update {} available", &[&u.version]))
-                        .small()
-                        .color(ACCENT);
-                    if ui
-                        .add(egui::Label::new(text).sense(egui::Sense::click()))
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .on_hover_text(tr("Show update"))
-                        .clicked()
-                    {
-                        self.update_dismissed = false;
-                    }
-                }
-                Some(UpdateState::Failed(Some(_), e)) => {
-                    let text = RichText::new(tr("Update failed")).small().color(ORANGE);
-                    if ui
-                        .add(egui::Label::new(text).sense(egui::Sense::click()))
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .on_hover_text(e)
-                        .clicked()
-                    {
-                        self.update_dismissed = false;
-                    }
-                }
-                Some(UpdateState::Failed(None, _)) => {
-                    if ui
-                        .add(
-                            egui::Label::new(
-                                RichText::new(tr("Update check failed"))
-                                    .small()
-                                    .color(ORANGE),
-                            )
-                            .sense(egui::Sense::click()),
-                        )
-                        .on_hover_text(tr("Click to try again"))
-                        .clicked()
-                    {
-                        self.check_for_updates(true);
-                    }
-                }
-                None => {
-                    let text = tr("Check for updates");
-                    if ui
-                        .add(
-                            egui::Label::new(RichText::new(text).small().weak())
-                                .sense(egui::Sense::click()),
-                        )
-                        .on_hover_text(tr("Check now"))
-                        .clicked()
-                    {
-                        self.check_for_updates(true);
-                    }
-                }
+                ),
+                _,
+            ) => {
+                let hint = tr("Show update").into();
+                (trf("{} available", &[&u.version]), ACCENT, hint)
             }
-        });
+            (Some(UpdateState::Failed(Some(_), e)), _) => {
+                (tr("Update failed").into(), ORANGE, e.clone())
+            }
+            (Some(UpdateState::Failed(None, e)), _) => {
+                let hint = format!("{e}\n{}", tr("Click to try again"));
+                (tr("Not checked").into(), ORANGE, hint)
+            }
+            (None, _) => {
+                let hint = tr("Check for updates").into();
+                (tr("Check now").into(), theme::TEXT_WEAK, hint)
+            }
+        };
+        let clicked = ui
+            .horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.add_space(4.0);
+                ui.label(RichText::new(trf("Version {}", &[&updater::CURRENT_VERSION])).small());
+                ui.label(RichText::new("·").small().weak());
+                let text = RichText::new(text).small().color(color);
+                let label = egui::Label::new(text).truncate();
+                if updater::blocked().is_some() {
+                    ui.add(label).on_hover_text(hint);
+                    return false;
+                }
+                ui.add(label.sense(egui::Sense::click()))
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(hint)
+                    .clicked()
+            })
+            .inner;
+        if !clicked {
+            return;
+        }
+        match &self.update {
+            None | Some(UpdateState::UpToDate | UpdateState::Failed(None, _)) => {
+                self.check_for_updates(true);
+            }
+            _ => self.update_dismissed = false,
+        }
     }
 
     fn sidebar(&mut self, ui: &mut egui::Ui) {
@@ -2640,10 +2629,12 @@ impl App {
         let mut changed = false;
         let mut problem = None;
         let mut folder = None;
+        let height = (ctx.content_rect().height() - 140.0).max(300.0);
         egui::Window::new(tr("Settings"))
             .open(&mut open)
             .vscroll(true)
-            .max_height((ctx.content_rect().height() - 140.0).max(300.0))
+            .default_height(height)
+            .max_height(height)
             .collapsible(false)
             .resizable(false)
             .default_width(480.0)
@@ -3137,7 +3128,7 @@ impl App {
                                             egui::ProgressBar::new(frac)
                                                 .desired_width(96.0)
                                                 .fill(ACCENT.gamma_multiply(0.55))
-                                                .show_percentage(),
+                                                .text(format!("{:.0} %", frac * 100.0)),
                                         );
                                         if ui
                                             .button("\u{e4f6}")

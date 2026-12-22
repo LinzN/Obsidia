@@ -6,7 +6,7 @@
 //! `OBSIDIA_UPDATE_URL` overrides the release endpoint.
 
 use crate::device;
-use crate::download::{self, net_error, write_error};
+use crate::download::{self, net_error, refuse_web_page, write_error};
 use crate::firmware;
 use crate::i18n::{tr, trf};
 use crate::system;
@@ -190,8 +190,9 @@ pub fn check() -> Result<Option<Update>> {
     if let Some(reason) = blocked() {
         bail!(reason);
     }
+    let url = latest_release_url();
     let resp = firmware::http()?
-        .get(latest_release_url())
+        .get(&url)
         .header("Accept", "application/vnd.github+json")
         .send()
         .map_err(net_error)?;
@@ -199,10 +200,10 @@ pub fn check() -> Result<Option<Update>> {
     if resp.status() == reqwest::StatusCode::NOT_FOUND {
         return Ok(None);
     }
-    let release: Release = resp
-        .error_for_status()
-        .and_then(|r| r.json())
-        .map_err(net_error)?;
+    let resp = resp.error_for_status().map_err(net_error)?;
+    refuse_web_page(&resp, &url)?;
+    let from = resp.url().clone();
+    let release: Release = resp.json().map_err(|e| net_error(e.with_url(from)))?;
 
     if release.draft || release.prerelease {
         return Ok(None);
@@ -326,12 +327,13 @@ fn sha256(path: &Path) -> Result<String> {
 }
 
 fn expected_checksum(url: &str, file_name: &str) -> Result<String> {
-    let text = firmware::http()?
+    let resp = firmware::http()?
         .get(url)
         .send()
         .and_then(|r| r.error_for_status())
-        .and_then(|r| r.text())
         .map_err(net_error)?;
+    refuse_web_page(&resp, url)?;
+    let text = resp.text().map_err(net_error)?;
     text.lines()
         .filter_map(|line| {
             let mut parts = line.split_whitespace();

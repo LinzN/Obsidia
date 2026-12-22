@@ -155,6 +155,8 @@ fn diagnose(lines: &[String], code: Option<i32>) -> String {
         tr("This backup is incomplete and can't be restored.")
     } else if known(&["cancel"]) {
         tr("It was cancelled on the device.")
+    } else if known(&["could not receive from mobilebackup2"]) {
+        tr("The connection to the device was lost. Use a USB port directly on the computer and another cable.")
     } else {
         return device::explain(problem);
     };
@@ -318,6 +320,8 @@ mod tests {
         );
         let reason = failure("ERROR: Could not connect to lockdownd, error code -17");
         assert!(reason.starts_with("Unlock the device"), "{reason}");
+        let reason = failure("ERROR: Could not receive from mobilebackup2 (-4)");
+        assert!(reason.contains("connection to the device was lost"));
         assert_eq!(failure("Backup Aborted."), "Backup Aborted.");
     }
 

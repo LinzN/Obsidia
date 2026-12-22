@@ -3,8 +3,8 @@
 //! stopped answering.
 
 use crate::i18n::{tr, trf};
-use anyhow::{anyhow, Result};
-use reqwest::blocking::Client;
+use anyhow::{anyhow, bail, Result};
+use reqwest::blocking::{Client, Response};
 use reqwest::{header, StatusCode};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -247,15 +247,8 @@ fn request(
         .and_then(|v| v.to_str().ok())
         .and_then(parse_content_range);
     let status = resp.status();
-    let page = resp
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .is_some_and(|t| t.as_bytes().starts_with(b"text/html"));
-    if status.is_success() && page {
-        return Err(Failure::Final(anyhow!(trf(
-            "{} was answered with a web page. This network may want you to sign in first, open any web page in the browser.",
-            &[&host(url)]
-        ))));
+    if status.is_success() {
+        refuse_web_page(&resp, url).map_err(Failure::Final)?;
     }
     let (offset, size) = match status {
         StatusCode::PARTIAL_CONTENT => match range {
@@ -314,6 +307,18 @@ fn parse_content_range(value: &str) -> Option<(Option<u64>, Option<u64>)> {
     let (range, total) = value.trim().strip_prefix("bytes")?.trim().split_once('/')?;
     let start = range.split('-').next().and_then(|s| s.trim().parse().ok());
     Some((start, total.trim().parse().ok()))
+}
+
+/// Guest networks answer every request with their login page.
+pub fn refuse_web_page(answer: &Response, url: &str) -> Result<()> {
+    let content = answer.headers().get(header::CONTENT_TYPE);
+    if content.is_some_and(|t| t.as_bytes().starts_with(b"text/html")) {
+        bail!(trf(
+            "{} was answered with a web page. This network may want you to sign in first, open any web page in the browser.",
+            &[&host(url)]
+        ));
+    }
+    Ok(())
 }
 
 fn host(url: &str) -> String {
