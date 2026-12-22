@@ -52,7 +52,13 @@ mod system {
     use std::path::Path;
 
     pub fn apple_devices() -> Option<Vec<UsbDevice>> {
-        read(Path::new("/sys/bus/usb/devices"))
+        // tests/cli.rs brings its own device
+        let test = std::env::var_os("OBSIDIA_TEST_USB").filter(|_| cfg!(debug_assertions));
+        read(
+            test.as_deref()
+                .unwrap_or("/sys/bus/usb/devices".as_ref())
+                .as_ref(),
+        )
     }
 
     pub(super) fn read(root: &Path) -> Option<Vec<UsbDevice>> {
