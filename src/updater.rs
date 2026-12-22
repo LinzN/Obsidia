@@ -29,7 +29,7 @@ pub struct Update {
     pub notes: String,
     pub page: String,
     pub asset: Option<Asset>,
-    checksums_url: Option<String>,
+    pub checksums_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

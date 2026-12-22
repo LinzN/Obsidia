@@ -203,10 +203,10 @@ impl Devices {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
-    fn device(ecid: u64, mode: Mode) -> Device {
+    pub fn device(ecid: u64, mode: Mode) -> Device {
         let normal = mode == Mode::Normal;
         Device {
             udid: if normal {

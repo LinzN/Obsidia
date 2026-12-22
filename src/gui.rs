@@ -4,6 +4,8 @@ mod device_pages;
 mod devices;
 mod flash;
 mod jobs;
+#[cfg(test)]
+mod tests;
 
 use crate::device::{self, Device, Mode};
 use crate::diagnostics::{self, Report};
@@ -42,6 +44,8 @@ const SETUP_TIME: Duration = Duration::from_secs(12);
 /// again after a while.
 const LIST_AGE: Duration = Duration::from_secs(6 * 60 * 60);
 const LIST_RETRY: Duration = Duration::from_secs(30);
+/// When to try an automatic download again that has failed.
+const PREFETCH_RETRY: Duration = Duration::from_secs(15 * 60);
 const LOG_LIMIT: usize = 5000;
 /// How long the status bar shows that something has worked.
 const NOTICE_TIME: Duration = Duration::from_secs(60);
@@ -103,7 +107,8 @@ enum Msg {
     AppleService(Option<device::ServiceState>),
     Diagnostics(String, Result<Report, String>),
     FindMy(String, Answer),
-    Backups(Vec<crate::backup::BackupInfo>),
+    /// The backups in a folder.
+    Backups(PathBuf, Vec<crate::backup::BackupInfo>),
     Encryption(String, Answer),
     Apps(String, Result<Vec<crate::apps::App>, String>),
     Notice(String, bool),
@@ -314,14 +319,17 @@ struct App {
     downloads: HashMap<String, Download>,
     finished_downloads: Vec<FinishedDownload>,
     show_downloads: bool,
-    /// Automatic downloads that were started. Each is only tried once, as the
-    /// user may have cancelled it.
-    prefetched: HashSet<String>,
+    /// Automatic downloads that were started, and when to try again if one has
+    /// failed. The user may have cancelled the others.
+    prefetched: HashMap<String, Option<Instant>>,
     local_files: Vec<firmware::LocalFirmware>,
     local_scan: Scan,
     /// The folder has changed while it was being read.
     local_again: bool,
     clean_pending: bool,
+    /// Files that were deleted automatically. Each is only tried once, it may
+    /// be in use or belong to somebody else.
+    cleaned: HashSet<PathBuf>,
     confirm_delete_firmware: Option<firmware::LocalFirmware>,
 
     selection: Option<Selection>,
@@ -372,6 +380,7 @@ struct App {
 impl App {
     /// The window with everything that runs in the background.
     fn new(ctx: &egui::Context) -> Self {
+        theme::apply(ctx);
         let (settings, problem) = Settings::load();
         crate::i18n::set_language(&settings.language);
         firmware::set_firmware_dir(settings.firmware_dir.clone());
@@ -414,7 +423,6 @@ impl App {
 
     /// Only the window.
     fn create(ctx: &egui::Context, settings: Settings, journal: Journal) -> Self {
-        theme::apply(ctx);
         let (tx, rx) = channel();
         Self {
             logo: load_logo(ctx),
@@ -438,11 +446,12 @@ impl App {
             downloads: HashMap::new(),
             finished_downloads: Vec::new(),
             show_downloads: false,
-            prefetched: HashSet::new(),
+            prefetched: HashMap::new(),
             local_files: Vec::new(),
             local_scan: Scan::default(),
             local_again: false,
             clean_pending: false,
+            cleaned: HashSet::new(),
             confirm_delete_firmware: None,
             selection: None,
             described: HashMap::new(),
@@ -584,17 +593,15 @@ impl App {
         }
     }
 
-    /// Delete downloaded firmware that Apple no longer signs. The file that is
-    /// selected for flashing is kept.
-    fn remove_expired(&mut self) {
-        let expired: Vec<PathBuf> = self
-            .local_files
+    /// Downloaded firmware that Apple no longer signs, except for the file
+    /// that is selected for flashing.
+    fn expired(&self) -> Vec<PathBuf> {
+        self.local_files
             .iter()
             .filter(|f| self.local_status(f) == LocalStatus::Expired)
             .filter(|f| self.selection != Some(Selection::Local(f.path.clone())))
             .map(|f| f.path.clone())
-            .collect();
-        self.delete_firmware(expired);
+            .collect()
     }
 
     /// Deletes files in the background: they are large, and Windows can keep
@@ -631,7 +638,9 @@ impl App {
             return;
         }
         self.clean_pending = false;
-        self.remove_expired();
+        let mut expired = self.expired();
+        expired.retain(|f| self.cleaned.insert(f.clone()));
+        self.delete_firmware(expired);
     }
 
     fn process_messages(&mut self) {
@@ -729,9 +738,10 @@ impl App {
                 self.described.insert(path, Some(info));
             }
             Msg::AppleService(state) => self.apple_service = state,
-            Msg::Backups(list) => {
-                self.backups = Some(list);
+            Msg::Backups(dir, list) => {
                 self.backups_loading = false;
+                // another folder may have been chosen meanwhile
+                self.backups = (dir == self.backup_dir()).then_some(list);
             }
             Msg::Encryption(key, state) => {
                 self.encryption.insert(key, state);
@@ -959,7 +969,13 @@ impl App {
                 continue;
             };
             let name = info.name.clone();
-            if !self.prefetched.insert(fw.url.clone()) || fw.is_cached() {
+            match self.prefetched.get(&fw.url) {
+                Some(None) => continue,
+                Some(Some(again)) if Instant::now() < *again => continue,
+                _ => {}
+            }
+            self.prefetched.insert(fw.url.clone(), None);
+            if fw.is_cached() {
                 continue;
             }
             self.log(format!(
@@ -1023,8 +1039,9 @@ impl App {
             Ended::Failed(e) => {
                 self.log(format!("Download failed: {label}: {e}"));
                 self.warn(trf("Download failed: {}", &[&e]));
-                // the next time the device is connected
-                self.prefetched.remove(url);
+                if let Some(again) = self.prefetched.get_mut(url) {
+                    *again = Some(Instant::now() + PREFETCH_RETRY);
+                }
             }
         }
         self.finished_downloads.insert(
@@ -2789,19 +2806,15 @@ impl App {
             if ui.button(tr("\u{e036} Refresh")).clicked() {
                 self.refresh_local_files();
             }
-            let expired = self
-                .local_files
-                .iter()
-                .filter(|f| self.local_status(f) == LocalStatus::Expired)
-                .count();
+            let expired = self.expired();
             if ui
                 .add_enabled(
-                    expired > 0 && !self.busy(),
-                    egui::Button::new(trf("\u{e4a6} Remove expired ({})", &[&expired])),
+                    !expired.is_empty() && !self.busy(),
+                    egui::Button::new(trf("\u{e4a6} Remove expired ({})", &[&expired.len()])),
                 )
                 .clicked()
             {
-                self.remove_expired();
+                self.delete_firmware(expired);
             }
             if ui
                 .checkbox(&mut self.settings.auto_clean, tr("Auto-clean"))

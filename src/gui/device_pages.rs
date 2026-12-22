@@ -42,7 +42,7 @@ pub(super) struct EncryptionDialog {
 }
 
 pub(super) struct Console {
-    pub device_key: String,
+    pub device: Device,
     pub log: Option<media::SysLog>,
     pub lines: Arc<Mutex<VecDeque<String>>>,
     /// Set when the log stopped by itself, with the reason.
@@ -127,7 +127,7 @@ impl App {
         let dir = self.backup_dir();
         self.spawn(move |out| {
             let list = answered(|| Ok(backup::list(&dir))).unwrap_or_default();
-            out.send(Msg::Backups(list));
+            out.send(Msg::Backups(dir, list));
         });
     }
 
@@ -870,7 +870,7 @@ impl App {
         let running = self
             .console
             .as_ref()
-            .is_some_and(|c| c.device_key == dev.key() && c.log.is_some());
+            .is_some_and(|c| c.device.is(&dev) && c.log.is_some());
 
         ui.horizontal(|ui| {
             if running {
@@ -924,7 +924,7 @@ impl App {
                         .lock()
                         .map(|l| l.iter().cloned().collect())
                         .unwrap_or_default();
-                    match media::save_syslog(&dev, &lines) {
+                    match media::save_syslog(&c.device, &lines) {
                         Ok(p) => {
                             self.inform(trf("Log saved to {}", &[&p.display()]));
                             if let Some(d) = p.parent() {
@@ -959,6 +959,11 @@ impl App {
             );
             return;
         };
+        if !c.device.is(&dev) {
+            let text = trf("This is the log of {}.", &[&c.device.label()]);
+            ui.label(RichText::new(text).color(ORANGE));
+            ui.add_space(6.0);
+        }
         let filter = c.filter.to_lowercase();
         let lines: Vec<String> = match &c.paused {
             Some(p) => p.clone(),
@@ -1011,7 +1016,7 @@ impl App {
             Ok(log) => {
                 let filter = self.console.take().map(|c| c.filter).unwrap_or_default();
                 self.console = Some(Console {
-                    device_key: dev.key().to_string(),
+                    device: dev.clone(),
                     log: Some(log),
                     lines,
                     ended,

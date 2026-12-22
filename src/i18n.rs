@@ -2,23 +2,50 @@
 //! German table maps each English text to its translation.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 
-static GERMAN: AtomicBool = AtomicBool::new(false);
+#[cfg(not(test))]
+mod german {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static GERMAN: AtomicBool = AtomicBool::new(false);
+
+    pub fn set(on: bool) {
+        GERMAN.store(on, Ordering::Relaxed);
+    }
+
+    pub fn get() -> bool {
+        GERMAN.load(Ordering::Relaxed)
+    }
+}
+
+/// Tests run side by side, so each of them has its own language.
+#[cfg(test)]
+mod german {
+    use std::cell::Cell;
+
+    thread_local!(static GERMAN: Cell<bool> = const { Cell::new(false) });
+
+    pub fn set(on: bool) {
+        GERMAN.set(on);
+    }
+
+    pub fn get() -> bool {
+        GERMAN.get()
+    }
+}
 
 /// "de", "en" or anything else for the system language.
 pub fn set_language(code: &str) {
-    let german = match code {
+    german::set(match code {
         "de" => true,
         "en" => false,
         _ => sys_locale::get_locale().is_some_and(|l| l.to_ascii_lowercase().starts_with("de")),
-    };
-    GERMAN.store(german, Ordering::Relaxed);
+    });
 }
 
 pub fn is_german() -> bool {
-    GERMAN.load(Ordering::Relaxed)
+    german::get()
 }
 
 /// Translation of `text` in the current language.
