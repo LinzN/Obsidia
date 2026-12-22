@@ -71,6 +71,7 @@ impl Window {
         std::mem::take(&mut self.0.ctx.plugin::<Commands>().lock().0)
     }
 
+    /// Draws until `done`, and once more so that the window shows it.
     fn wait(&mut self, done: impl Fn(&App) -> bool) -> Vec<ViewportCommand> {
         let start = Instant::now();
         let mut commands = Vec::new();
@@ -79,6 +80,7 @@ impl Window {
             std::thread::sleep(Duration::from_millis(10));
             commands.extend(self.draw());
         }
+        commands.extend(self.draw());
         commands
     }
 

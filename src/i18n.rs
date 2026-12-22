@@ -811,7 +811,9 @@ mod tests {
             if path.ends_with("i18n.rs") {
                 continue;
             }
+            // Git gives the files Windows line ends on Windows
             let code = std::fs::read_to_string(&path).unwrap();
+            let code = code.replace("\r\n", "\n");
             for call in ["tr(", "trf("] {
                 for (at, _) in code.match_indices(call) {
                     let part_of_a_name = |c: char| c.is_alphanumeric() || c == '_';
