@@ -266,7 +266,7 @@ impl App {
         TableBuilder::new(ui)
             .striped(true)
             .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
-            .column(Column::remainder().at_least(160.0))
+            .column(Column::remainder().at_least(160.0).clip(true))
             .column(Column::auto().at_least(90.0))
             .column(Column::auto().at_least(130.0))
             .column(Column::auto().at_least(80.0))
@@ -284,12 +284,11 @@ impl App {
                             ui.spacing_mut().item_spacing.y = 1.0;
                             ui.add_space(7.0);
                             let lock = if b.encrypted { "\u{e2fe} " } else { "" };
-                            ui.label(format!("{lock}{}", b.device_name));
-                            ui.label(
-                                RichText::new(format!("{}  {}", b.product, b.serial))
-                                    .small()
-                                    .weak(),
-                            );
+                            let name = format!("{lock}{}", b.device_name);
+                            ui.add(egui::Label::new(name).truncate());
+                            let model = format!("{}  {}", b.product, b.serial);
+                            let model = RichText::new(model).small().weak();
+                            ui.add(egui::Label::new(model).truncate());
                         });
                     });
                     row.col(|ui| {
@@ -661,7 +660,7 @@ impl App {
         TableBuilder::new(ui)
             .striped(true)
             .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
-            .column(Column::remainder().at_least(200.0))
+            .column(Column::remainder().at_least(200.0).clip(true))
             .column(Column::auto().at_least(80.0))
             .column(Column::auto().at_least(90.0))
             .column(Column::auto().at_least(150.0))
@@ -677,8 +676,9 @@ impl App {
                         ui.vertical(|ui| {
                             ui.spacing_mut().item_spacing.y = 1.0;
                             ui.add_space(7.0);
-                            ui.label(&a.name);
-                            ui.label(RichText::new(&a.bundle_id).small().weak());
+                            ui.add(egui::Label::new(&a.name).truncate());
+                            let id = RichText::new(&a.bundle_id).small().weak();
+                            ui.add(egui::Label::new(id).truncate());
                         });
                     });
                     row.col(|ui| {

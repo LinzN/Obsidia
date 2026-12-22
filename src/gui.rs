@@ -2233,17 +2233,15 @@ impl App {
                 running.sort_by(|a, b| a.1.label.cmp(&b.1.label));
                 for (url, dl) in running {
                     ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(&dl.label).strong());
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui
-                                .small_button("\u{e4f6}")
-                                .on_hover_text(tr("Cancel (can be resumed)"))
-                                .clicked()
-                            {
-                                cancel = Some(url.clone());
-                            }
-                        });
+                    let label = RichText::new(&dl.label).strong();
+                    label_and_button(ui, label, |ui| {
+                        if ui
+                            .small_button("\u{e4f6}")
+                            .on_hover_text(tr("Cancel (can be resumed)"))
+                            .clicked()
+                        {
+                            cancel = Some(url.clone());
+                        }
                     });
                     match dl.progress {
                         Progress::Downloading { done, total } => {
@@ -2316,22 +2314,18 @@ impl App {
                         };
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(icon).color(color));
-                            ui.label(&f.label);
-                            let Some(dir) = f.file.as_deref().and_then(Path::parent) else {
-                                return;
-                            };
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if ui
-                                        .small_button("\u{e256}")
-                                        .on_hover_text(tr("Show in folder"))
-                                        .clicked()
-                                    {
-                                        open = Some(dir.to_path_buf());
-                                    }
-                                },
-                            );
+                            label_and_button(ui, f.label.as_str().into(), |ui| {
+                                let Some(dir) = f.file.as_deref().and_then(Path::parent) else {
+                                    return;
+                                };
+                                if ui
+                                    .small_button("\u{e256}")
+                                    .on_hover_text(tr("Show in folder"))
+                                    .clicked()
+                                {
+                                    open = Some(dir.to_path_buf());
+                                }
+                            });
                         });
                         match &f.result {
                             Ended::Done(_) => {}
@@ -4035,6 +4029,19 @@ fn option_card(ui: &mut egui::Ui, selected: bool, title: &str, text: &str) -> bo
     focus_ring(ui, &resp, theme::RADIUS);
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
         .clicked()
+}
+
+/// A text with a button at the right. If there is not enough room, the text is
+/// shortened.
+fn label_and_button(ui: &mut egui::Ui, text: RichText, button: impl FnOnce(&mut egui::Ui)) {
+    let size = egui::vec2(ui.available_width(), ui.spacing().interact_size.y);
+    let layout = egui::Layout::right_to_left(egui::Align::Center);
+    ui.allocate_ui_with_layout(size, layout, |ui| {
+        button(ui);
+        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            ui.add(egui::Label::new(text).truncate());
+        });
+    });
 }
 
 /// Card inside `ui.columns`, whose justified layout would stretch the text.

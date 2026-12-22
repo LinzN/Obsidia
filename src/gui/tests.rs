@@ -517,3 +517,364 @@ fn everything_can_be_drawn_in_english() {
 fn everything_can_be_drawn_in_german() {
     draw_everything("de");
 }
+
+const LOG_LINE: &str = "12:00:00  A long line in the log. ";
+
+/// Letters that can be seen, and the area they cover.
+struct Ink {
+    text: String,
+    rect: egui::Rect,
+}
+
+/// Texts on top of each other, and texts that are cut off at the side.
+fn unreadable(w: &Window) -> Vec<String> {
+    /// Rounding, and letters that lean out of their box.
+    const SLACK: f32 = 1.5;
+    let output = w.0.output();
+    let screen = w.0.ctx.content_rect();
+    let mut problems = Vec::new();
+    let mut inks: Vec<Ink> = Vec::new();
+    // what comes later is drawn on top; windows cover what is behind them
+    let mut covers: Vec<(usize, egui::Rect)> = Vec::new();
+    let mut shapes: Vec<_> = output.shapes.iter().rev().map(|s| (s.clip_rect, &s.shape)).collect();
+    while let Some((clip, shape)) = shapes.pop() {
+        match shape {
+            egui::Shape::Vec(inner) => shapes.extend(inner.iter().rev().map(|s| (clip, s))),
+            egui::Shape::Rect(r) if r.fill.is_opaque() => {
+                covers.push((inks.len(), r.rect.intersect(clip)));
+            }
+            egui::Shape::Text(t) if t.opacity_factor > 0.0 => {
+                for row in &t.galley.rows {
+                    let text = row.text();
+                    if text.trim().is_empty() {
+                        continue;
+                    }
+                    let offset = t.pos.to_vec2() + row.pos.to_vec2();
+                    let full = row.row.visuals.mesh_bounds.translate(offset);
+                    let clip = clip.intersect(screen);
+                    let rect = full.intersect(clip);
+                    if !rect.is_positive() {
+                        continue;
+                    }
+                    // the log can be scrolled to the side
+                    if text.starts_with(LOG_LINE) {
+                        continue;
+                    }
+                    if full.left() < clip.left() - SLACK || full.right() > clip.right() + SLACK {
+                        problems.push(format!("cut off: {text:?} at {full:?}, visible {clip:?}"));
+                    }
+                    let index = inks.len();
+                    for (i, other) in inks.iter().enumerate() {
+                        let both = rect.intersect(other.rect);
+                        let covered = |(at, r): &(usize, egui::Rect)| {
+                            *at > i && *at <= index && r.expand(0.5).contains_rect(both)
+                        };
+                        if both.width() > SLACK
+                            && both.height() > SLACK
+                            && !covers.iter().any(covered)
+                        {
+                            problems.push(format!("{text:?} is on {:?} at {both:?}", other.text));
+                        }
+                    }
+                    inks.push(Ink { text, rect });
+                }
+            }
+            _ => {}
+        }
+    }
+    assert!(!inks.is_empty(), "nothing is drawn");
+    problems
+}
+
+/// Everything that can be on the screen, in the smallest window, a usual one,
+/// and one that is high enough to show what is otherwise reached by scrolling.
+fn read_everything(language: &str, name: &'static str) {
+    i18n::set_language(language);
+    let mut problems = std::collections::BTreeSet::new();
+    let mut w = Window::new();
+    let phone = Device {
+        name: name.into(),
+        build: Some("22C152".into()),
+        serial: Some("F2LXK9Q1P7".into()),
+        battery: Some(100),
+        capacity: Some(1_024_000_000_000),
+        ..phone(0x1A_0D0E_3C21_801E, "18.2.1")
+    };
+    let locked = Device {
+        trusted: Some(false),
+        product: "?".into(),
+        name: name.into(),
+        ..device(3, Mode::Normal)
+    };
+    let others = [recovery(2), device(4, Mode::Dfu)];
+    let mut check = |w: &mut Window, what: &str| {
+        for size in [[1040.0, 640.0], [1280.0, 800.0], [1040.0, 2400.0]] {
+            w.0.set_size(size.into());
+            w.0.run_steps(6);
+            for problem in unreadable(w) {
+                problems.insert(format!("{what}, {}x{}: {problem}", size[0], size[1]));
+            }
+        }
+    };
+
+    let states: [(&str, &[Device], &[Device]); 5] = [
+        ("no device", &[], &[]),
+        ("phone", std::slice::from_ref(&phone), &[]),
+        ("three devices", std::slice::from_ref(&phone), &others),
+        ("locked", std::slice::from_ref(&locked), &[]),
+        ("recovery", &[], &others[..1]),
+    ];
+    for (state, normal, recovery) in states {
+        for _ in 0..3 {
+            w.found(normal, recovery);
+        }
+        fill(w.app(), &phone, name);
+        w.app().tab = Tab::Flash;
+        for (page, what) in [
+            (FlashPage::SmartFlash, "smart flash"),
+            (FlashPage::FirmwareDownload, "firmware download"),
+            (FlashPage::LocalFirmware, "local firmware"),
+            (FlashPage::Guide, "guide"),
+        ] {
+            w.app().page = page;
+            check(&mut w, &format!("{state}, {what}"));
+        }
+        w.app().tab = Tab::Device;
+        for (page, what) in [
+            (DevicePage::Overview, "overview"),
+            (DevicePage::Backups, "backups"),
+            (DevicePage::Apps, "apps"),
+            (DevicePage::Media, "media"),
+            (DevicePage::Console, "console"),
+        ] {
+            w.app().device_page = page;
+            check(&mut w, &format!("{state}, {what}"));
+        }
+        w.app().tab = Tab::Toolbox;
+        check(&mut w, &format!("{state}, toolbox"));
+    }
+
+    for _ in 0..3 {
+        w.found(std::slice::from_ref(&phone), &others);
+    }
+    fill(w.app(), &phone, name);
+    w.app().tab = Tab::Flash;
+    w.app().page = FlashPage::SmartFlash;
+    type Change = Box<dyn Fn(&mut App)>;
+    let set = |change: fn(&mut App)| Box::new(change) as Change;
+    let (target, target2, target3) = (phone.clone(), phone.clone(), phone.clone());
+    let windows: Vec<(&str, Change, Change)> = vec![
+        ("settings", set(|a| a.show_settings = true), set(|a| a.show_settings = false)),
+        ("about", set(|a| a.show_about = true), set(|a| a.show_about = false)),
+        ("log", set(|a| a.show_log = true), set(|a| a.show_log = false)),
+        ("downloads", set(|a| a.show_downloads = true), set(|a| a.show_downloads = false)),
+        ("drivers", set(|a| a.open_drivers()), set(|a| a.drivers = None)),
+        ("dfu", set(|a| a.open_dfu_assistant(None)), set(|a| a.dfu = None)),
+        (
+            "delete backup",
+            set(|a| a.confirm_delete_backup = Some(backup("a", true))),
+            set(|a| a.confirm_delete_backup = None),
+        ),
+        (
+            "restore",
+            Box::new(move |a| {
+                a.backup_restore = Some(device_pages::RestoreDialog {
+                    target: target.clone(),
+                    backup: BackupInfo { encrypted: true, ..backup("a", true) },
+                    password: String::new(),
+                })
+            }),
+            set(|a| a.backup_restore = None),
+        ),
+        (
+            "encryption",
+            Box::new(move |a| {
+                a.enc_dialog = Some(device_pages::EncryptionDialog {
+                    device: target2.clone(),
+                    enable: true,
+                    password: "a".into(),
+                    repeat: "b".into(),
+                })
+            }),
+            set(|a| a.enc_dialog = None),
+        ),
+        (
+            "uninstall",
+            Box::new(move |a| a.confirm_uninstall = Some((target3.clone(), an_app(name)))),
+            set(|a| a.confirm_uninstall = None),
+        ),
+        (
+            "delete firmware",
+            set(|a| a.confirm_delete_firmware = Some(a_file())),
+            set(|a| a.confirm_delete_firmware = None),
+        ),
+        (
+            "failure",
+            set(|a| a.failure = Some(("Backup".into(), "It did not work. ".repeat(20)))),
+            set(|a| a.failure = None),
+        ),
+        (
+            "update",
+            set(|a| {
+                a.update = Some(UpdateState::Available(Update {
+                    version: "1.10.12".into(),
+                    notes: "- A long line about what has changed. ".repeat(8),
+                    page: String::new(),
+                    asset: None,
+                    checksums_url: None,
+                }))
+            }),
+            set(|_| ()),
+        ),
+        ("notes", set(|a| a.show_release_notes = true), set(|a| a.show_release_notes = false)),
+    ];
+    for (what, open, close) in &windows {
+        open(w.app());
+        check(&mut w, what);
+        close(w.app());
+        w.draw();
+    }
+
+    w.click(tr(FLASH));
+    check(&mut w, "flash dialog");
+    w.app().pending_flash = None;
+    w.start(JobKind::Flash);
+    w.app().handle(Msg::Job(job::Event::Status(
+        "Downloading a file that is needed for this device, this takes some time ...".into(),
+        Some(42.0),
+    )));
+    check(&mut w, "job");
+    w.close();
+    check(&mut w, "leaving");
+    w.app().leaving = None;
+    for result in [
+        None,
+        Some(jobs::Ended::Done("The device starts now.".into())),
+        Some(jobs::Ended::Failed("It did not work. ".repeat(20))),
+    ] {
+        w.app().flash_view = Some(FlashView { label: phone.label(), result });
+        check(&mut w, "progress");
+    }
+    let problems: Vec<_> = problems.into_iter().collect();
+    assert!(problems.is_empty(), "{} problems:\n{}", problems.len(), problems.join("\n"));
+}
+
+fn an_app(name: &str) -> crate::apps::App {
+    crate::apps::App {
+        bundle_id: format!("com.example.{}", name.to_lowercase().replace(' ', "-")),
+        name: name.into(),
+        version: "2026.12.22.1234".into(),
+        size: Some(123_456_789_000),
+    }
+}
+
+fn a_file() -> firmware::LocalFirmware {
+    firmware::LocalFirmware {
+        path: "iPhone15,2_18.2.1_22C152_Restore.ipsw".into(),
+        size: 8_000_000_000,
+        product: Some(MODEL.into()),
+        version: Some("18.2.1".into()),
+        buildid: Some("22C152".into()),
+        damaged: false,
+    }
+}
+
+/// Content for every page, with values as long as they can be.
+fn fill(app: &mut App, phone: &Device, name: &str) {
+    let long = |complete| BackupInfo {
+        device_name: name.into(),
+        version: "18.2.1".into(),
+        size: 123_456_789_000,
+        encrypted: true,
+        ..backup("a", complete)
+    };
+    app.backups = Some(vec![long(true), long(false)]);
+    let damaged = firmware::LocalFirmware { damaged: true, ..a_file() };
+    let renamed = firmware::LocalFirmware {
+        path: format!("{name} {name}.ipsw").into(),
+        product: None,
+        version: None,
+        ..a_file()
+    };
+    app.local_files = vec![a_file(), damaged, renamed];
+    let key = phone.key().to_string();
+    let list = Some(Ok(vec![an_app(name), an_app("Notes")]));
+    app.apps.insert(key.clone(), device_pages::AppsState { list, loading: false });
+    app.encryption.insert(key.clone(), Answer::No);
+    app.find_my.insert(key.clone(), Answer::Yes);
+    let battery = diagnostics::Battery {
+        level: Some(100),
+        cycles: Some(1412),
+        design_capacity: Some(3200),
+        full_capacity: Some(2784),
+        temperature: Some(31.4),
+        voltage: Some(4.21),
+        charging: Some(true),
+        external_power: Some(true),
+        serial: Some("F8Y1234567890ABCDEF".into()),
+    };
+    let report = Report {
+        battery: Some(battery),
+        hardware: vec![
+            (tr("Model number"), "MQ0G3ZD/A".into()),
+            (tr("Wi-Fi address"), "aa:bb:cc:dd:ee:ff".into()),
+        ],
+        storage_total: Some(1_000_000_000_000),
+        storage_free: Some(123_000_000_000),
+    };
+    let state = DiagState { report: Some(Ok(report)), loading: false, fetched: Instant::now() };
+    app.diag.insert(key, state);
+    let label = format!("{name} - 18.2.1 (22C152)");
+    let (done, total) = (3_000_000_000, 8_000_000_000);
+    for (i, progress) in [
+        Progress::Downloading { done, total },
+        Progress::Reconnecting { done, total },
+        Progress::Verifying { done, total },
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let download = Download {
+            label: label.clone(),
+            progress,
+            cancel: Default::default(),
+            speed: 123_456_789.0,
+            sample: (Instant::now(), done),
+        };
+        app.downloads.insert(format!("https://firmware.invalid/{i}"), download);
+    }
+    app.finished_downloads = [
+        jobs::Ended::Done(String::new()),
+        jobs::Ended::Failed("The connection was lost. ".repeat(5)),
+    ]
+    .into_iter()
+    .map(|result| FinishedDownload {
+        label: label.clone(),
+        result,
+        file: Some("folder/file.ipsw".into()),
+    })
+    .collect();
+    app.log = vec![LOG_LINE.repeat(10)];
+}
+
+const LONG_NAME: &str = "The very long name of Maximilian's work telephone";
+
+#[test]
+fn all_texts_can_be_read_in_english() {
+    read_everything("en", "iPhone");
+}
+
+#[test]
+fn all_texts_can_be_read_in_german() {
+    read_everything("de", "iPhone");
+}
+
+#[test]
+fn long_names_can_be_read_in_english() {
+    read_everything("en", LONG_NAME);
+}
+
+#[test]
+fn long_names_can_be_read_in_german() {
+    read_everything("de", LONG_NAME);
+}
