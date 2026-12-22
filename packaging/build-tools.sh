@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Builds the libimobiledevice tools for the Linux and macOS packages, from the
-# versions in tools.txt. Ubuntu and Debian install versions that are years old
-# and can't restore current iOS, Homebrew has no idevicerestore at all.
+# versions in tools.txt. Ubuntu 24.04 and Debian 12 install an idevicerestore
+# from 2020 that can't restore iOS 16 and newer, Homebrew has none at all.
 #   packaging/build-tools.sh dist/tools
 #
 # Needs git, autoconf, automake, libtool, pkg-config, cmake and a C compiler.

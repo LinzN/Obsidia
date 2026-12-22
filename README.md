@@ -103,8 +103,8 @@ Or install a downloaded package directly:
 sudo apt install ./obsidia_<version>-1_amd64.deb
 ```
 
-The package contains the libimobiledevice tools, because the ones of Ubuntu and Debian are too
-old for current iOS versions. Obsidia appears in the application menu.
+The package contains the libimobiledevice tools, because Ubuntu 24.04 and Debian 12 install
+versions that can't restore iOS 16 and newer. Obsidia appears in the application menu.
 
 ### macOS
 
