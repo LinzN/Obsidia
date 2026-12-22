@@ -12,6 +12,22 @@ use egui_kittest::Harness;
 const MODEL: &str = "iPhone15,2";
 const FLASH: &str = "\u{e2de}  Flash";
 
+/// Collects what the window is told to do. A click takes several frames, but
+/// the harness only keeps the output of the last one.
+#[derive(Default)]
+struct Commands(Vec<ViewportCommand>);
+
+impl egui::Plugin for Commands {
+    fn debug_name(&self) -> &'static str {
+        "commands"
+    }
+
+    fn output_hook(&mut self, _: &egui::Context, output: &mut egui::FullOutput) {
+        let window = &output.viewport_output[&ViewportId::ROOT];
+        self.0.extend(window.commands.iter().cloned());
+    }
+}
+
 struct Window(Harness<'static, Option<App>>);
 
 impl Window {
@@ -36,6 +52,7 @@ impl Window {
                     None,
                 ),
         );
+        window.0.ctx.add_plugin(Commands::default());
         let mut app = App::create(&window.0.ctx, Settings::default(), Journal::none());
         app.missing_tools.clear();
         *window.0.state_mut() = Some(app);
@@ -50,13 +67,8 @@ impl Window {
 
     /// Draws a few frames. Returns what the window was told to do.
     fn draw(&mut self) -> Vec<ViewportCommand> {
-        let mut commands = Vec::new();
-        for _ in 0..4 {
-            self.0.step();
-            let output = &self.0.output().viewport_output[&ViewportId::ROOT];
-            commands.extend(output.commands.iter().cloned());
-        }
-        commands
+        self.0.run_steps(4);
+        std::mem::take(&mut self.0.ctx.plugin::<Commands>().lock().0)
     }
 
     fn wait(&mut self, done: impl Fn(&App) -> bool) -> Vec<ViewportCommand> {
@@ -268,8 +280,8 @@ fn the_window_stays_open_while_something_is_running() {
     assert!(w.app().job.as_ref().unwrap().stopping.is_none());
 
     w.close();
-    assert_eq!(w.click("Stop and close"), []);
-    let commands = w.wait(|app| app.job.is_none());
+    let mut commands = w.click("Stop and close");
+    commands.extend(w.wait(|app| app.job.is_none()));
     assert_eq!(commands, [ViewportCommand::Close]);
 }
 
